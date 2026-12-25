@@ -76,8 +76,17 @@ test("trimConversationHistory preserves system prompt and drops orphaned tool re
   assert.notEqual(trimmed[1].role, "tool");
 });
 
-test("OPENAI_FRIEND_TOOLS includes searchWeb, getWeather, and getCurrentTime", () => {
+test("OPENAI_FRIEND_TOOLS includes all 8 friend & task tools", () => {
   const names = OPENAI_FRIEND_TOOLS.map((t) => t.function.name);
-  assert.deepEqual(names, ["searchWeb", "getWeather", "getCurrentTime"]);
+  assert.deepEqual(names, [
+    "searchWeb",
+    "getNewsHeadlines",
+    "getWeather",
+    "getCurrentTime",
+    "calculate",
+    "convertCurrency",
+    "readWebPage",
+    "manageNotes",
+  ]);
   assert.ok(getVoicePreviewLine("Zephyr").length > 10);
 });

@@ -10,20 +10,19 @@ import {
 } from "./openai-compat.ts";
 import {
   FRIEND_SYSTEM_INSTRUCTION,
-  fetchWeather,
-  formatCurrentTime,
   toolNameToKind,
   type CitationSource,
 } from "./live-tools.ts";
+import type { ActiveToolKind } from "./agent-state.ts";
 
 const MAX_TOOL_ROUNDS = 4;
 
 export interface RunOpenAiTurnCallbacks {
   onTranscriptDelta: (fullText: string) => void;
   onAudioChunk: (base64Pcm24k: string) => void;
-  onToolState: (tool: "search" | "weather" | "time" | null, status: "running" | "done") => void;
+  onToolState: (tool: ActiveToolKind, status: "running" | "done") => void;
   onSources: (sources: CitationSource[]) => void;
-  runSearchWeb: (query: string) => Promise<{ answer: string; sources: CitationSource[] }>;
+  executeTool: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
 }
 
 export interface RunOpenAiTurnParams {
@@ -400,20 +399,7 @@ export async function runOpenAiVoiceTurn({
 
         let toolOutput: Record<string, unknown>;
         try {
-          if (name === "searchWeb") {
-            const query = typeof args.query === "string" ? args.query : "";
-            const result = await callbacks.runSearchWeb(query);
-            if (result.sources.length > 0) callbacks.onSources(result.sources);
-            toolOutput = { answer: result.answer, sources: result.sources.map((s) => s.title) };
-          } else if (name === "getWeather") {
-            const city = typeof args.city === "string" ? args.city : "";
-            toolOutput = { ...(await fetchWeather(city)) };
-          } else if (name === "getCurrentTime") {
-            const timezone = typeof args.timezone === "string" ? args.timezone : "UTC";
-            toolOutput = { ...formatCurrentTime(timezone) };
-          } else {
-            toolOutput = { error: `Unknown tool: ${name}` };
-          }
+          toolOutput = await callbacks.executeTool(name, args);
         } catch (err) {
           toolOutput = { error: err instanceof Error ? err.message : "Tool execution failed." };
         }

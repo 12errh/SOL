@@ -50,7 +50,7 @@ export const OPENAI_FRIEND_TOOLS = [
     function: {
       name: "searchWeb",
       description:
-        "Searches the live web for current events, recent news, sports scores, releases, or facts during casual conversation.",
+        "Searches the live web for current events, recent news, sports results, releases, or facts during casual conversation.",
       parameters: {
         type: "object",
         properties: {
@@ -60,6 +60,23 @@ export const OPENAI_FRIEND_TOOLS = [
           },
         },
         required: ["query"],
+      },
+    },
+  },
+  {
+    type: "function" as const,
+    function: {
+      name: "getNewsHeadlines",
+      description:
+        "Fetches top live breaking news headlines, optionally filtered by topic like 'tech', 'sports', 'AI', or 'world'.",
+      parameters: {
+        type: "object",
+        properties: {
+          topic: {
+            type: "string",
+            description: "Optional topic filter. Omit or pass empty string for top world news.",
+          },
+        },
       },
     },
   },
@@ -95,6 +112,93 @@ export const OPENAI_FRIEND_TOOLS = [
           },
         },
         required: ["timezone"],
+      },
+    },
+  },
+  {
+    type: "function" as const,
+    function: {
+      name: "calculate",
+      description:
+        "Safely evaluates math expressions (+ - * / % ^, parentheses, sqrt, abs, round, sin, cos, tan, log, pi, e).",
+      parameters: {
+        type: "object",
+        properties: {
+          expression: {
+            type: "string",
+            description: "Math expression to evaluate, e.g. '(145 * 1.18) / 4'.",
+          },
+        },
+        required: ["expression"],
+      },
+    },
+  },
+  {
+    type: "function" as const,
+    function: {
+      name: "convertCurrency",
+      description: "Converts an amount between currencies using live exchange rates.",
+      parameters: {
+        type: "object",
+        properties: {
+          amount: {
+            type: "number",
+            description: "Numeric amount to convert.",
+          },
+          from: {
+            type: "string",
+            description: "3-letter source currency code (e.g. 'USD').",
+          },
+          to: {
+            type: "string",
+            description: "3-letter target currency code (e.g. 'PKR', 'EUR').",
+          },
+        },
+        required: ["amount", "from", "to"],
+      },
+    },
+  },
+  {
+    type: "function" as const,
+    function: {
+      name: "readWebPage",
+      description:
+        "Fetches and extracts readable text from a public HTTPS webpage URL so you can summarize or answer questions about it.",
+      parameters: {
+        type: "object",
+        properties: {
+          url: {
+            type: "string",
+            description: "Full public https:// URL to read.",
+          },
+        },
+        required: ["url"],
+      },
+    },
+  },
+  {
+    type: "function" as const,
+    function: {
+      name: "manageNotes",
+      description:
+        "Manages the user's personal task and note list for this session (add, list, complete, remove, clear).",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            description: "One of: 'add', 'list', 'complete', 'remove', 'clear'.",
+          },
+          text: {
+            type: "string",
+            description: "Task or note text (when action is 'add').",
+          },
+          id: {
+            type: "number",
+            description: "Task ID number (when action is 'complete' or 'remove').",
+          },
+        },
+        required: ["action"],
       },
     },
   },

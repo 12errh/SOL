@@ -13,7 +13,16 @@ export type SessionPhase =
   | "active"
   | "error";
 
-export type ActiveToolKind = "search" | "weather" | "time" | null;
+export type ActiveToolKind =
+  | "search"
+  | "weather"
+  | "time"
+  | "news"
+  | "math"
+  | "currency"
+  | "webpage"
+  | "notes"
+  | null;
 
 export type VisualAgentState =
   | "idle"
@@ -135,8 +144,18 @@ export function resolveParticleState(input: AgentVisualInputs): VisualAgentState
   if (input.phase === "idle") return "idle";
   if (input.phase === "connecting") return "listening";
 
-  if (input.activeTool === "search") return "research";
-  if (input.activeTool === "weather" || input.activeTool === "time") return "analyse";
+  if (input.activeTool === "search" || input.activeTool === "news" || input.activeTool === "webpage") {
+    return "research";
+  }
+  if (
+    input.activeTool === "weather" ||
+    input.activeTool === "time" ||
+    input.activeTool === "math" ||
+    input.activeTool === "currency" ||
+    input.activeTool === "notes"
+  ) {
+    return "analyse";
+  }
 
   if (input.isSpeaking) {
     return input.mode === "translate" ? "streaming" : "speaking";
@@ -164,9 +183,15 @@ export function getStateCaption(
     case "error":
       return "Connection lost";
     case "research":
+      if (activeTool === "news") return "Checking headlines";
+      if (activeTool === "webpage") return "Reading page";
       return "Searching the web";
     case "analyse":
-      return activeTool === "weather" ? "Checking weather" : "Checking the time";
+      if (activeTool === "weather") return "Checking weather";
+      if (activeTool === "math") return "Doing the math";
+      if (activeTool === "currency") return "Checking exchange rates";
+      if (activeTool === "notes") return "Updating your list";
+      return "Checking the time";
     case "streaming":
       return targetLanguageLabel ? `Translating to ${targetLanguageLabel}` : "Translating";
     case "speaking":

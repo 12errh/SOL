@@ -16,11 +16,8 @@ import {
 } from "./lib/agent-state.ts";
 import {
   FRIEND_SYSTEM_INSTRUCTION,
-  extractUrlCitations,
-  fetchWeather,
-  formatCurrentTime,
+  NoteManager,
   toolNameToKind,
-  type CitationSource,
 } from "./lib/live-tools.ts";
 import {
   validateCustomLlmConfig,
@@ -28,6 +25,7 @@ import {
   type OpenAiMessage,
 } from "./lib/openai-compat.ts";
 import { runOpenAiVoiceTurn } from "./lib/server-openai-turn.ts";
+import { executeFriendTool } from "./lib/server-tool-runner.ts";
 import { isLikelyEchoTranscript } from "./lib/voice-barge.ts";
 
 const dev = process.env.NODE_ENV !== "production";
@@ -70,7 +68,7 @@ const friendToolDeclarations: FunctionDeclaration[] = [
   {
     name: "searchWeb",
     description:
-      "Searches the live web for current events, news, sports scores, releases, or facts during casual conversation.",
+      "Searches the live web for current events, news, sports results, releases, or facts during casual conversation.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -80,6 +78,20 @@ const friendToolDeclarations: FunctionDeclaration[] = [
         },
       },
       required: ["query"],
+    },
+  },
+  {
+    name: "getNewsHeadlines",
+    description:
+      "Fetches top live breaking news headlines, optionally filtered by topic like 'tech', 'sports', 'AI', or 'world'.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic: {
+          type: Type.STRING,
+          description: "Optional topic filter. Omit or leave empty for top world headlines.",
+        },
+      },
     },
   },
   {
@@ -111,6 +123,81 @@ const friendToolDeclarations: FunctionDeclaration[] = [
       required: ["timezone"],
     },
   },
+  {
+    name: "calculate",
+    description:
+      "Safely evaluates math expressions (+ - * / % ^, parentheses, sqrt, abs, round, sin, cos, tan, log, pi, e).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        expression: {
+          type: Type.STRING,
+          description: "Math expression to evaluate, e.g. '(145 * 1.18) / 4'.",
+        },
+      },
+      required: ["expression"],
+    },
+  },
+  {
+    name: "convertCurrency",
+    description: "Converts an amount between currencies using live exchange rates.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        amount: {
+          type: Type.NUMBER,
+          description: "Numeric amount to convert.",
+        },
+        from: {
+          type: Type.STRING,
+          description: "3-letter source currency code, e.g. 'USD'.",
+        },
+        to: {
+          type: Type.STRING,
+          description: "3-letter target currency code, e.g. 'PKR' or 'EUR'.",
+        },
+      },
+      required: ["amount", "from", "to"],
+    },
+  },
+  {
+    name: "readWebPage",
+    description:
+      "Fetches and extracts readable text from a public HTTPS webpage URL so you can summarize or answer questions about it.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        url: {
+          type: Type.STRING,
+          description: "Full public https:// URL to read.",
+        },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "manageNotes",
+    description:
+      "Manages the user's personal task and note list for this session (add, list, complete, remove, clear).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: "One of: 'add', 'list', 'complete', 'remove', 'clear'.",
+        },
+        text: {
+          type: Type.STRING,
+          description: "Task or note text (when action is 'add').",
+        },
+        id: {
+          type: Type.NUMBER,
+          description: "Task ID number (when action is 'complete' or 'remove').",
+        },
+      },
+      required: ["action"],
+    },
+  },
 ];
 
 function sendJson(ws: WebSocket, payload: Record<string, unknown>) {
@@ -131,22 +218,6 @@ function humanizeLiveError(err: unknown): string {
     return "Live voice model is currently unavailable for this key.";
   }
   return raw.slice(0, 180) || "Unable to connect to live session.";
-}
-
-async function runSearchWeb(query: string): Promise<{ answer: string; sources: CitationSource[] }> {
-  const trimmed = query.trim();
-  if (!trimmed) {
-    return { answer: "No search query was provided.", sources: [] };
-  }
-  const interaction = await ai.interactions.create({
-    model: "gemini-helium",
-    input: `Give a crisp, conversational 1-2 sentence factual answer suitable to share aloud with a friend. Query: ${trimmed}`,
-    tools: [{ type: "google_search" }],
-    store: false,
-  });
-  const answer = interaction.output_text?.trim() || "I couldn't find clear details on that just now.";
-  const sources = extractUrlCitations(interaction.steps);
-  return { answer, sources };
 }
 
 type LiveSession = Awaited<ReturnType<typeof liveAi.live.connect>>;
@@ -189,6 +260,7 @@ wss.on("connection", (clientWs) => {
   let activeTurnAbort: AbortController | null = null;
   let closing = false;
   let initializing = false;
+  const noteManager = new NoteManager();
   const pendingAudio: string[] = [];
 
   const clearFlushTimer = () => {
@@ -273,7 +345,18 @@ wss.on("connection", (clientWs) => {
               sendJson(clientWs, { type: "sources", sources });
             }
           },
-          runSearchWeb,
+          executeTool: (name, args) =>
+            executeFriendTool({
+              name,
+              args,
+              ai,
+              noteManager,
+              onSources: (sources) => {
+                if (!controller.signal.aborted) {
+                  sendJson(clientWs, { type: "sources", sources });
+                }
+              },
+            }),
         },
       });
       if (!controller.signal.aborted) {
@@ -305,43 +388,20 @@ wss.on("connection", (clientWs) => {
       const kind = toolNameToKind(name);
       sendJson(clientWs, { type: "tool", tool: kind, status: "running" });
       try {
-        if (name === "searchWeb") {
-          const query = typeof call.args?.query === "string" ? call.args.query : "";
-          const result = await runSearchWeb(query);
-          if (result.sources.length > 0) {
-            sendJson(clientWs, { type: "sources", sources: result.sources });
-          }
-          responses.push({
-            id: call.id,
-            name,
-            response: {
-              answer: result.answer,
-              sources: result.sources.map((s) => s.title),
-            },
-          });
-        } else if (name === "getWeather") {
-          const city = typeof call.args?.city === "string" ? call.args.city : "";
-          const weather = await fetchWeather(city);
-          responses.push({
-            id: call.id,
-            name,
-            response: { ...weather },
-          });
-        } else if (name === "getCurrentTime") {
-          const tz = typeof call.args?.timezone === "string" ? call.args.timezone : "UTC";
-          const time = formatCurrentTime(tz);
-          responses.push({
-            id: call.id,
-            name,
-            response: { ...time },
-          });
-        } else {
-          responses.push({
-            id: call.id,
-            name,
-            response: { error: `Unknown tool: ${name}` },
-          });
-        }
+        const result = await executeFriendTool({
+          name,
+          args: (call.args ?? {}) as Record<string, unknown>,
+          ai,
+          noteManager,
+          onSources: (sources) => {
+            sendJson(clientWs, { type: "sources", sources });
+          },
+        });
+        responses.push({
+          id: call.id,
+          name,
+          response: result,
+        });
       } catch (err) {
         responses.push({
           id: call.id,

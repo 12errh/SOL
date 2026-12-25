@@ -556,8 +556,18 @@ export function useLiveAgent(): UseLiveAgentResult {
 
         if (msg.type === "tool") {
           const kind = msg.tool;
-          if (msg.status === "running" && (kind === "search" || kind === "weather" || kind === "time")) {
-            setActiveTool(kind);
+          const validKinds = new Set([
+            "search",
+            "weather",
+            "time",
+            "news",
+            "math",
+            "currency",
+            "webpage",
+            "notes",
+          ]);
+          if (msg.status === "running" && typeof kind === "string" && validKinds.has(kind)) {
+            setActiveTool(kind as ActiveToolKind);
             setIsThinking(false);
           } else if (msg.status === "done") {
             setActiveTool(null);

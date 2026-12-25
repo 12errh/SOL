@@ -7,7 +7,7 @@ A minimal real-time voice friend and live speech-to-speech translator centered o
 - **Real-Time Voice Friend (`Talk` mode)**
   - **Gemini Live (`gemini-4-live`)** — native low-latency bidirectional voice conversation.
   - **Custom OpenAI-Compatible LLM** — bring your own provider (pre-configured with **Groq · `openai/gpt-oss-120b`**) with live speech-to-text (`gemini-3.5-transcribe-live`), streaming completions, tool calling, and single-stream TTS output (`gemini-3.8-flash-lite-tts`).
-  - Built-in conversational tools: live **web search** (with citation links), **weather** (Open-Meteo, no key required), and **current time** for any IANA timezone.
+  - Built-in live tools: **web search** (with automatic Wikipedia + Google News RSS fallback when Gemini search hits quota limits), **breaking news headlines**, **weather** (Open-Meteo), **current time**, **safe math calculator**, **live currency converter**, **public webpage reader** (SSRF-protected), and **session tasks & notes** (`add`, `list`, `complete`, `remove`, `clear`).
 - **Live Speech-to-Speech Translation (`Translate` mode)**
   - Powered by `gemini-4-live-translate` with 20 target languages, optional speaker voice mirroring or preset voices, and optional target-language echo.
 - **Voice Demos**
