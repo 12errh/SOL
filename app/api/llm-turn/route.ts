@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { NoteManager, type CitationSource, type NoteItem } from "@/lib/live-tools";
+import { NoteManager, type CitationSource } from "@/lib/live-tools";
 import { validateCustomLlmConfig, type OpenAiMessage } from "@/lib/openai-compat";
 import { ai, audioAi } from "@/lib/server-clients";
 import { runOpenAiVoiceTurn } from "@/lib/server-openai-turn";
@@ -10,18 +10,7 @@ export const maxDuration = 60;
 
 function hydrateNotes(raw: unknown): NoteManager {
   const manager = new NoteManager();
-  if (!Array.isArray(raw)) return manager;
-  for (const item of raw.slice(0, 50)) {
-    if (!item || typeof item !== "object") continue;
-    const obj = item as Partial<NoteItem>;
-    if (typeof obj.text === "string" && obj.text.trim()) {
-      const added = manager.execute("add", obj.text);
-      const last = added.notes[added.notes.length - 1];
-      if (obj.done && last) {
-        manager.execute("complete", undefined, last.id);
-      }
-    }
-  }
+  manager.hydrate(raw);
   return manager;
 }
 

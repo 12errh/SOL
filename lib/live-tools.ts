@@ -625,6 +625,39 @@ export class NoteManager {
     };
   }
 
+  hydrate(raw: unknown): void {
+    if (!Array.isArray(raw)) return;
+    const seen = new Set<number>();
+    const nextItems: NoteItem[] = [];
+    let maxId = 0;
+
+    for (const entry of raw.slice(0, 50)) {
+      if (!entry || typeof entry !== "object") continue;
+      const obj = entry as Partial<NoteItem>;
+      const text = typeof obj.text === "string" ? obj.text.trim().slice(0, 200) : "";
+      if (!text) continue;
+      let id =
+        typeof obj.id === "number" && Number.isInteger(obj.id) && obj.id > 0
+          ? obj.id
+          : maxId + 1;
+      while (seen.has(id)) id += 1;
+      seen.add(id);
+      if (id > maxId) maxId = id;
+      nextItems.push({
+        id,
+        text,
+        done: Boolean(obj.done),
+        createdAt:
+          typeof obj.createdAt === "string" && obj.createdAt.trim()
+            ? obj.createdAt
+            : new Date().toISOString(),
+      });
+    }
+
+    this.items = nextItems;
+    this.nextId = maxId + 1;
+  }
+
   list(): NoteItem[] {
     return this.items.map((n) => ({ ...n }));
   }

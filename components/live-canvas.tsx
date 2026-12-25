@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { ParticleAgent } from "@/components/ui/particle-agent";
+import { TasksDrawer } from "@/components/tasks-drawer";
 import { useLiveAgent } from "@/hooks/use-live-agent";
 import {
   PRESET_VOICES,
@@ -171,6 +172,16 @@ export function LiveCanvas() {
           Sol
         </span>
       </div>
+
+      {/* Minimal sleek tasks drawer synced with Sol's voice tool */}
+      <TasksDrawer
+        notes={agent.notes}
+        notesUpdatedKey={agent.notesUpdatedKey}
+        onAdd={agent.addNote}
+        onToggle={agent.toggleNote}
+        onRemove={agent.removeNote}
+        onClearCompleted={agent.clearCompletedNotes}
+      />
 
       {/* Bottom floating HUD: subtle state/caption + ultra-minimal control bar */}
       <div className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex flex-col items-center gap-3.5 px-4 pb-6 sm:pb-8">

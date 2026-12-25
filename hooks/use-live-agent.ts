@@ -33,9 +33,17 @@ import {
   FADE_OUT_SEC,
   PreRollBuffer,
   computeNextStartTime,
-  isLikelyEchoTranscript,
   shouldAcceptServerInterrupt,
+  shouldAcceptVoiceInterruption,
 } from "@/lib/voice-barge";
+import {
+  NOTES_STORAGE_KEY,
+  addLocalNote,
+  clearCompletedNotes as clearDoneNotes,
+  removeLocalNote,
+  sanitizeNotes,
+  toggleLocalNote,
+} from "@/lib/notes-utils";
 import {
   FRIEND_SYSTEM_INSTRUCTION,
   FRIEND_TOOL_DECLARATIONS,
@@ -44,7 +52,8 @@ import {
   type NoteItem,
 } from "@/lib/live-tools";
 
-const TURN_SILENCE_MS = 780;
+const TURN_SILENCE_MS = 820;
+const SERVER_TURN_SAFETY_MS = 12000;
 const PREFS_KEY = "sol_voice_prefs_v1";
 
 interface StoredPrefs {
@@ -122,6 +131,8 @@ export interface UseLiveAgentResult {
   inputTranscript: string;
   outputTranscript: string;
   sources: CitationSource[];
+  notes: NoteItem[];
+  notesUpdatedKey: number;
   errorMessage: string | null;
   rippleKey: number;
   micLevelRef: React.RefObject<number>;
@@ -136,6 +147,10 @@ export interface UseLiveAgentResult {
   setFriendVoice: (voice: string) => void;
   setTranslateVoice: (voice: string | null) => void;
   setEchoTargetLanguage: (echo: boolean) => void;
+  addNote: (text: string) => void;
+  toggleNote: (id: number) => void;
+  removeNote: (id: number) => void;
+  clearCompletedNotes: () => void;
   toggleMute: () => void;
   start: () => Promise<void>;
   stop: () => void;
@@ -162,9 +177,13 @@ export function useLiveAgent(): UseLiveAgentResult {
   const [inputTranscript, setInputTranscript] = useState("");
   const [outputTranscript, setOutputTranscript] = useState("");
   const [sources, setSources] = useState<CitationSource[]>([]);
+  const [notes, setNotes] = useState<NoteItem[]>([]);
+  const [notesUpdatedKey, setNotesUpdatedKey] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [rippleKey, setRippleKey] = useState(0);
 
+  const notesRef = useRef<NoteItem[]>([]);
+  const notesLoadedRef = useRef(false);
   const prefsLoadedRef = useRef(false);
   useEffect(() => {
     const id = window.setTimeout(() => {
@@ -182,6 +201,19 @@ export function useLiveAgent(): UseLiveAgentResult {
       }
       if (typeof saved.friendVoice === "string" && saved.friendVoice.trim()) {
         setFriendVoice(saved.friendVoice);
+      }
+      if (!notesLoadedRef.current) {
+        notesLoadedRef.current = true;
+        try {
+          const rawNotes = window.localStorage.getItem(NOTES_STORAGE_KEY);
+          if (rawNotes) {
+            const parsed = sanitizeNotes(JSON.parse(rawNotes));
+            notesRef.current = parsed;
+            setNotes(parsed);
+          }
+        } catch {
+          // Ignore corrupted storage entries.
+        }
       }
     }, 0);
     return () => window.clearTimeout(id);
@@ -201,6 +233,15 @@ export function useLiveAgent(): UseLiveAgentResult {
       // Ignore storage errors.
     }
   }, [engine, customBaseUrl, customModel, friendVoice]);
+
+  useEffect(() => {
+    if (!notesLoadedRef.current) return;
+    try {
+      window.localStorage.setItem(NOTES_STORAGE_KEY, JSON.stringify(notes));
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [notes]);
 
   const liveSessionRef = useRef<LiveSession | null>(null);
   const inputCtxRef = useRef<AudioContext | null>(null);
@@ -227,7 +268,10 @@ export function useLiveAgent(): UseLiveAgentResult {
   const meterRafRef = useRef(0);
   const micQuietTimerRef = useRef<number | null>(null);
   const speakingTimerRef = useRef<number | null>(null);
+  const serverTurnActiveRef = useRef(false);
+  const serverTurnSafetyTimerRef = useRef<number | null>(null);
   const isSpeakingRef = useRef(false);
+  const micActiveRef = useRef(false);
   const lastSpokeAtRef = useRef<number | null>(null);
   const flushSentRef = useRef(false);
   const intentionallyStoppedRef = useRef(false);
@@ -236,15 +280,42 @@ export function useLiveAgent(): UseLiveAgentResult {
   const preRollRef = useRef<PreRollBuffer>(new PreRollBuffer(3));
   const silentBase64CacheRef = useRef<Map<number, string>>(new Map());
 
-  // OpenAI-compatible turn state + stateless serverless note list.
+  // OpenAI-compatible turn state + persistent serverless note list.
   const historyRef = useRef<OpenAiMessage[]>([]);
-  const notesRef = useRef<NoteItem[]>([]);
   const pendingTranscriptRef = useRef("");
   const flushTimerRef = useRef<number | null>(null);
   const llmAbortRef = useRef<AbortController | null>(null);
   const assistantSpokenTextRef = useRef("");
   const assistantOutputUntilMsRef = useRef(0);
   const triggerOpenAiTurnRef = useRef<(() => Promise<void>) | null>(null);
+
+  const commitNotes = useCallback((next: NoteItem[], fromVoice = false) => {
+    const clean = sanitizeNotes(next);
+    notesRef.current = clean;
+    setNotes(clean);
+    if (fromVoice) {
+      setNotesUpdatedKey((k) => k + 1);
+    }
+  }, []);
+
+  const clearServerTurnActive = useCallback(() => {
+    serverTurnActiveRef.current = false;
+    if (serverTurnSafetyTimerRef.current !== null) {
+      window.clearTimeout(serverTurnSafetyTimerRef.current);
+      serverTurnSafetyTimerRef.current = null;
+    }
+  }, []);
+
+  const markServerTurnActive = useCallback(() => {
+    serverTurnActiveRef.current = true;
+    if (serverTurnSafetyTimerRef.current !== null) {
+      window.clearTimeout(serverTurnSafetyTimerRef.current);
+    }
+    serverTurnSafetyTimerRef.current = window.setTimeout(() => {
+      serverTurnActiveRef.current = false;
+      serverTurnSafetyTimerRef.current = null;
+    }, SERVER_TURN_SAFETY_MS);
+  }, []);
 
   useEffect(() => {
     engineRef.current = engine;
@@ -305,8 +376,12 @@ export function useLiveAgent(): UseLiveAgentResult {
 
     nextStartTimeRef.current = 0;
     isSpeakingRef.current = false;
+    assistantOutputUntilMsRef.current = 0;
+    assistantSpokenTextRef.current = "";
+    clearServerTurnActive();
     mouthLevelRef.current = -1;
     bargeDetectorRef.current.reset();
+    preRollRef.current.clear();
     setIsSpeaking(false);
 
     if (speakingTimerRef.current !== null) {
@@ -366,7 +441,7 @@ export function useLiveAgent(): UseLiveAgentResult {
         }
       }
     }
-  }, []);
+  }, [clearServerTurnActive]);
 
   const interruptLlmTurn = useCallback(() => {
     assistantSpokenTextRef.current = "";
@@ -381,6 +456,7 @@ export function useLiveAgent(): UseLiveAgentResult {
   const teardown = useCallback(
     (nextPhase: SessionPhase = "idle") => {
       clearFlushTimer();
+      clearServerTurnActive();
       interruptLlmTurn();
       stopPlayback(false);
 
@@ -446,15 +522,18 @@ export function useLiveAgent(): UseLiveAgentResult {
       }
 
       micLevelRef.current = 0;
+      micActiveRef.current = false;
       lastSpokeAtRef.current = null;
       pendingTranscriptRef.current = "";
+      assistantSpokenTextRef.current = "";
+      assistantOutputUntilMsRef.current = 0;
       flushSentRef.current = false;
       setMicActive(false);
       setIsThinking(false);
       setActiveTool(null);
       setPhase(nextPhase);
     },
-    [clearFlushTimer, interruptLlmTurn, stopPlayback],
+    [clearFlushTimer, clearServerTurnActive, interruptLlmTurn, stopPlayback],
   );
 
   const scheduleAudioChunk = useCallback(
@@ -505,14 +584,20 @@ export function useLiveAgent(): UseLiveAgentResult {
         activeBuffersRef.current.delete(src);
         if (activeBuffersRef.current.size === 0) {
           if (speakingTimerRef.current !== null) window.clearTimeout(speakingTimerRef.current);
+          const stillStreaming =
+            serverTurnActiveRef.current || llmAbortRef.current !== null;
+          const tailDelayMs = stillStreaming ? 850 : 420;
           speakingTimerRef.current = window.setTimeout(() => {
             if (activeBuffersRef.current.size === 0 && playbackEpochRef.current === myEpoch) {
               isSpeakingRef.current = false;
               mouthLevelRef.current = -1;
-              bargeDetectorRef.current.resetTurnOnly();
+              // Never wipe echo protection mid-turn while more chunks are still streaming.
+              if (!serverTurnActiveRef.current && llmAbortRef.current === null) {
+                bargeDetectorRef.current.resetTurnOnly();
+              }
               setIsSpeaking(false);
             }
-          }, 280);
+          }, tailDelayMs);
         }
       };
 
@@ -635,7 +720,10 @@ export function useLiveAgent(): UseLiveAgentResult {
               historyRef.current = evt.history as OpenAiMessage[];
             }
             if (Array.isArray(evt.notes)) {
-              notesRef.current = evt.notes as NoteItem[];
+              const incoming = evt.notes as NoteItem[];
+              const changed =
+                JSON.stringify(incoming) !== JSON.stringify(notesRef.current);
+              commitNotes(incoming, changed);
             }
             setIsThinking(false);
           } else if (evt.type === "error" && typeof evt.message === "string") {
@@ -654,7 +742,7 @@ export function useLiveAgent(): UseLiveAgentResult {
       }
       setIsThinking(false);
     }
-  }, [clearFlushTimer, interruptLlmTurn, scheduleAudioChunk]);
+  }, [clearFlushTimer, commitNotes, interruptLlmTurn, scheduleAudioChunk]);
 
   useEffect(() => {
     triggerOpenAiTurnRef.current = triggerOpenAiTurn;
@@ -692,7 +780,7 @@ export function useLiveAgent(): UseLiveAgentResult {
             setSources(data.sources);
           }
           if (Array.isArray(data.notes)) {
-            notesRef.current = data.notes;
+            commitNotes(data.notes as NoteItem[], name === "manageNotes");
           }
           responses.push({
             id: call.id,
@@ -717,7 +805,7 @@ export function useLiveAgent(): UseLiveAgentResult {
         activeSession.sendToolResponse({ functionResponses: responses });
       }
     },
-    [],
+    [commitNotes],
   );
 
   const start = useCallback(async () => {
@@ -803,14 +891,23 @@ export function useLiveAgent(): UseLiveAgentResult {
           const content = message.serverContent;
 
           if (activeEngine === "openai-compat") {
-            const assistantActive =
-              llmAbortRef.current !== null || Date.now() < assistantOutputUntilMsRef.current + 750;
+            const nowMs = performance.now();
+            const assistantBusy =
+              llmAbortRef.current !== null ||
+              isSpeakingRef.current ||
+              Date.now() < assistantOutputUntilMsRef.current + 900;
 
             if (content?.interimInputTranscription?.text) {
               const interimText = content.interimInputTranscription.text.trim();
-              if (assistantActive && isLikelyEchoTranscript(interimText, assistantSpokenTextRef.current)) {
-                return;
-              }
+              const allowInterrupt = shouldAcceptVoiceInterruption({
+                assistantBusy,
+                gateOpen: bargeDetectorRef.current.isGateOpen(),
+                lastGateOpenAtMs: bargeDetectorRef.current.getLastGateOpenAtMs(),
+                nowMs,
+                heardText: interimText,
+                assistantSpokenText: assistantSpokenTextRef.current,
+              });
+              if (!allowInterrupt) return;
               if (llmAbortRef.current) interruptLlmTurn();
               const preview = `${pendingTranscriptRef.current} ${interimText}`.trim();
               setInputTranscript(preview);
@@ -821,9 +918,15 @@ export function useLiveAgent(): UseLiveAgentResult {
             if (content?.inputTranscription?.text) {
               const chunk = content.inputTranscription.text.trim();
               if (chunk) {
-                if (assistantActive && isLikelyEchoTranscript(chunk, assistantSpokenTextRef.current)) {
-                  return;
-                }
+                const allowInterrupt = shouldAcceptVoiceInterruption({
+                  assistantBusy,
+                  gateOpen: bargeDetectorRef.current.isGateOpen(),
+                  lastGateOpenAtMs: bargeDetectorRef.current.getLastGateOpenAtMs(),
+                  nowMs,
+                  heardText: chunk,
+                  assistantSpokenText: assistantSpokenTextRef.current,
+                });
+                if (!allowInterrupt) return;
                 if (llmAbortRef.current) interruptLlmTurn();
                 pendingTranscriptRef.current = pendingTranscriptRef.current
                   ? `${pendingTranscriptRef.current} ${chunk}`
@@ -834,32 +937,61 @@ export function useLiveAgent(): UseLiveAgentResult {
                 clearFlushTimer();
                 flushTimerRef.current = window.setTimeout(() => {
                   void triggerOpenAiTurnRef.current?.();
-                }, 760);
+                }, TURN_SILENCE_MS);
               }
             }
             return;
           }
 
           if (content?.inputTranscription?.text) {
-            setInputTranscript(content.inputTranscription.text.trim());
-            setOutputTranscript("");
-            setSources([]);
-            if (!isSpeakingRef.current) {
-              setIsThinking(true);
+            const heard = content.inputTranscription.text.trim();
+            if (heard) {
+              if (activeMode === "talk") {
+                const assistantBusy =
+                  isSpeakingRef.current ||
+                  serverTurnActiveRef.current ||
+                  Date.now() < assistantOutputUntilMsRef.current + 900;
+                const allow = shouldAcceptVoiceInterruption({
+                  assistantBusy,
+                  gateOpen: bargeDetectorRef.current.isGateOpen(),
+                  lastGateOpenAtMs: bargeDetectorRef.current.getLastGateOpenAtMs(),
+                  nowMs: performance.now(),
+                  heardText: heard,
+                  assistantSpokenText: assistantSpokenTextRef.current,
+                });
+                if (!allow) return;
+              }
+              setInputTranscript(heard);
+              setOutputTranscript("");
+              setSources([]);
+              if (!isSpeakingRef.current) {
+                setIsThinking(true);
+              }
             }
           }
 
           if (content?.outputTranscription?.text) {
             const incoming = content.outputTranscription.text;
+            markServerTurnActive();
             setOutputTranscript((prev) => {
-              if (!prev || incoming.startsWith(prev)) return incoming.trim();
-              if (prev.endsWith(incoming)) return prev;
-              return `${prev} ${incoming}`.replace(/\s+/g, " ").trim();
+              const next =
+                !prev || incoming.startsWith(prev)
+                  ? incoming.trim()
+                  : prev.endsWith(incoming)
+                    ? prev
+                    : `${prev} ${incoming}`.replace(/\s+/g, " ").trim();
+              assistantSpokenTextRef.current = next;
+              return next;
             });
           }
 
           for (const part of content?.modelTurn?.parts ?? []) {
             if (part.inlineData?.data) {
+              markServerTurnActive();
+              const approxBytes = Math.floor((part.inlineData.data.length * 3) / 4);
+              const chunkMs = (approxBytes / 2 / LIVE_OUTPUT_SAMPLE_RATE) * 1000;
+              assistantOutputUntilMsRef.current =
+                Math.max(Date.now(), assistantOutputUntilMsRef.current) + chunkMs;
               scheduleAudioChunk(part.inlineData.data);
             }
           }
@@ -873,10 +1005,12 @@ export function useLiveAgent(): UseLiveAgentResult {
               );
               if (!accept) return;
             }
+            clearServerTurnActive();
             stopPlayback(true);
           }
 
           if (content?.turnComplete) {
+            clearServerTurnActive();
             setIsThinking(false);
           }
 
@@ -886,6 +1020,7 @@ export function useLiveAgent(): UseLiveAgentResult {
             message.toolCall.functionCalls.length > 0 &&
             liveSessionRef.current
           ) {
+            markServerTurnActive();
             void handleGeminiToolCalls(liveSessionRef.current, message.toolCall.functionCalls);
           }
         },
@@ -944,8 +1079,8 @@ export function useLiveAgent(): UseLiveAgentResult {
                   realtimeInputConfig: {
                     automaticActivityDetection: {
                       startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
-                      prefixPaddingMs: 140,
-                      silenceDurationMs: 650,
+                      prefixPaddingMs: 160,
+                      silenceDurationMs: 850,
                     },
                   },
                   inputAudioTranscription: {},
@@ -1000,18 +1135,25 @@ export function useLiveAgent(): UseLiveAgentResult {
         const frameBase64 = float32ToPcm16Base64(pcmSamples);
         const activeLive = liveSessionRef.current;
 
+        const assistantBusy =
+          isSpeakingRef.current ||
+          serverTurnActiveRef.current ||
+          llmAbortRef.current !== null ||
+          Date.now() < assistantOutputUntilMsRef.current + 350;
+
         // In Talk mode, guard outbound mic audio with a peak-hold echo envelope gate
-        // so laptop/phone/Bluetooth speaker bleed never leaks through or cuts Sol off.
+        // so laptop/phone/Bluetooth speaker bleed never leaks through or cuts Sol off
+        // during long multi-sentence answers or brief network chunk gaps.
         let forwardRealAudio = true;
         if (modeRef.current === "talk") {
           const outCtx = outputCtxRef.current;
           const hwLatencySec =
-            (outCtx?.outputLatency ?? 0.12) + (outCtx?.baseLatency ?? 0.02);
+            (outCtx?.outputLatency ?? 0.14) + (outCtx?.baseLatency ?? 0.025);
           const decision = bargeDetectorRef.current.update({
             nowMs,
             micLevel: level,
             outputLevel: mouthLevelRef.current > 0 ? mouthLevelRef.current : 0,
-            assistantSpeaking: isSpeakingRef.current,
+            assistantSpeaking: assistantBusy,
             extraOutputLatencyMs: Math.round(hwLatencySec * 1000),
           });
           forwardRealAudio = decision.shouldForward;
@@ -1042,18 +1184,22 @@ export function useLiveAgent(): UseLiveAgentResult {
         if (forwardRealAudio && level > 0.08) {
           lastSpokeAtRef.current = nowMs;
           flushSentRef.current = false;
-          setMicActive(true);
+          if (!micActiveRef.current) {
+            micActiveRef.current = true;
+            setMicActive(true);
+          }
           if (micQuietTimerRef.current !== null) window.clearTimeout(micQuietTimerRef.current);
           micQuietTimerRef.current = window.setTimeout(() => {
+            micActiveRef.current = false;
             setMicActive(false);
-          }, 260);
+          }, 280);
         }
 
         // Natural turn endpointing after a brief pause in speech (OpenAI-compatible mode).
         if (
           engineRef.current === "openai-compat" &&
           modeRef.current === "talk" &&
-          !isSpeakingRef.current &&
+          !assistantBusy &&
           lastSpokeAtRef.current !== null &&
           !flushSentRef.current &&
           pendingTranscriptRef.current.trim().length > 0 &&
@@ -1096,6 +1242,8 @@ export function useLiveAgent(): UseLiveAgentResult {
     scheduleAudioChunk,
     stopPlayback,
     clearFlushTimer,
+    clearServerTurnActive,
+    markServerTurnActive,
     interruptLlmTurn,
     handleGeminiToolCalls,
     getSilentFrameBase64,
@@ -1114,6 +1262,7 @@ export function useLiveAgent(): UseLiveAgentResult {
       mutedRef.current = next;
       if (next) {
         micLevelRef.current = 0;
+        micActiveRef.current = false;
         bargeDetectorRef.current.reset();
         preRollRef.current.clear();
         setMicActive(false);
@@ -1121,6 +1270,31 @@ export function useLiveAgent(): UseLiveAgentResult {
       return next;
     });
   }, []);
+
+  const addNote = useCallback(
+    (text: string) => {
+      commitNotes(addLocalNote(notesRef.current, text), false);
+    },
+    [commitNotes],
+  );
+
+  const toggleNote = useCallback(
+    (id: number) => {
+      commitNotes(toggleLocalNote(notesRef.current, id), false);
+    },
+    [commitNotes],
+  );
+
+  const removeNote = useCallback(
+    (id: number) => {
+      commitNotes(removeLocalNote(notesRef.current, id), false);
+    },
+    [commitNotes],
+  );
+
+  const clearCompletedNotes = useCallback(() => {
+    commitNotes(clearDoneNotes(notesRef.current), false);
+  }, [commitNotes]);
 
   const setMode = useCallback(
     (next: AgentMode) => {
@@ -1196,6 +1370,8 @@ export function useLiveAgent(): UseLiveAgentResult {
     inputTranscript,
     outputTranscript,
     sources,
+    notes,
+    notesUpdatedKey,
     errorMessage,
     rippleKey,
     micLevelRef,
@@ -1210,6 +1386,10 @@ export function useLiveAgent(): UseLiveAgentResult {
     setFriendVoice,
     setTranslateVoice,
     setEchoTargetLanguage,
+    addNote,
+    toggleNote,
+    removeNote,
+    clearCompletedNotes,
     toggleMute,
     start,
     stop,

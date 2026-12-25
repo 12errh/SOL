@@ -5,19 +5,21 @@
  * while genuine human mid-sentence interruptions still cut in cleanly.
  */
 
-export const JITTER_LEAD_SEC = 0.14;
-export const UNDERRUN_CUSHION_SEC = 0.065;
-export const FADE_OUT_SEC = 0.028;
+export const JITTER_LEAD_SEC = 0.16;
+export const UNDERRUN_CUSHION_SEC = 0.09;
+export const FADE_OUT_SEC = 0.032;
 
-export const ECHO_GRACE_MS = 300;
-export const POST_SPEECH_TAIL_MS = 480;
-export const OUTPUT_ENVELOPE_HOLD_MS = 620;
-export const BARGE_IN_MIN_LEVEL = 0.4;
-export const BARGE_IN_SILENT_LEVEL = 0.24;
-export const BARGE_IN_ECHO_RATIO = 1.25;
-export const BARGE_IN_HOLD_MS = 340;
-export const BARGE_IN_CLOSE_QUIET_MS = 480;
-export const SERVER_INTERRUPT_WINDOW_MS = 950;
+export const ECHO_GRACE_MS = 380;
+export const POST_SPEECH_TAIL_MS = 750;
+export const OUTPUT_ENVELOPE_HOLD_MS = 820;
+export const BARGE_IN_MIN_LEVEL = 0.52;
+export const BARGE_IN_SILENT_LEVEL = 0.28;
+export const BARGE_IN_ECHO_RATIO = 1.48;
+export const BARGE_IN_HOLD_MS = 440;
+export const BARGE_IN_KEEP_OPEN_LEVEL = 0.14;
+export const BARGE_IN_CLOSE_QUIET_MS = 460;
+export const BARGE_IN_REARM_MS = 420;
+export const SERVER_INTERRUPT_WINDOW_MS = 1150;
 
 const INTERRUPT_KEYWORDS = new Set([
   "stop",
@@ -47,8 +49,8 @@ export function computeNextStartTime(
   underrunCushionSec = UNDERRUN_CUSHION_SEC,
 ): { startAt: number; nextStart: number; isFreshStart: boolean } {
   const safeDuration = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
-  // Truly idle: no previous schedule or finished well in the past (> 350ms ago).
-  const isFreshStart = currentNextStartSec <= 0 || currentNextStartSec < nowSec - 0.35;
+  // Truly idle: no previous schedule or finished well in the past (> 650ms ago).
+  const isFreshStart = currentNextStartSec <= 0 || currentNextStartSec < nowSec - 0.65;
   if (isFreshStart) {
     const startAt = nowSec + jitterLeadSec;
     return { startAt, nextStart: startAt + safeDuration, isFreshStart: true };
@@ -115,6 +117,35 @@ export function shouldAcceptServerInterrupt(
   return nowMs - lastGateOpenAtMs <= SERVER_INTERRUPT_WINDOW_MS;
 }
 
+/**
+ * Decide whether an incoming STT transcript should interrupt or replace an
+ * active assistant turn. Blocks late STT chunks from the user's previous
+ * question AND speaker bleed transcripts during long multi-segment replies
+ * whenever the acoustic barge-in gate never genuinely opened.
+ */
+export function shouldAcceptVoiceInterruption(params: {
+  assistantBusy: boolean;
+  gateOpen: boolean;
+  lastGateOpenAtMs: number | null;
+  nowMs: number;
+  heardText: string;
+  assistantSpokenText: string;
+}): boolean {
+  const {
+    assistantBusy,
+    gateOpen,
+    lastGateOpenAtMs,
+    nowMs,
+    heardText,
+    assistantSpokenText,
+  } = params;
+  if (!assistantBusy) return true;
+  if (!shouldAcceptServerInterrupt(gateOpen, lastGateOpenAtMs, nowMs)) {
+    return false;
+  }
+  return !isLikelyEchoTranscript(heardText, assistantSpokenText);
+}
+
 export interface BargeInDecision {
   shouldForward: boolean;
   justTriggered: boolean;
@@ -129,6 +160,7 @@ export interface BargeInDecision {
  *    so syllable dips never expose speaker echo from a loud syllable just before)
  *  - Adaptive speaker-bleed margin learned conservatively while gate is closed
  *  - Post-speech acoustic tail protection after playback ends
+ *  - Re-arm cooldown after the gate closes during speech to eliminate flicker/choking
  *  - Candidate-only pre-roll flag so echo frames are never flushed on barge-in
  */
 export class BargeInDetector {
@@ -137,6 +169,7 @@ export class BargeInDetector {
   private aboveSinceMs: number | null = null;
   private lastLoudMs: number | null = null;
   private lastGateOpenAtMs: number | null = null;
+  private rearmUntilMs = 0;
   private gateOpen = false;
   private outputEnvelope = 0;
   private lastUpdateMs: number | null = null;
@@ -147,6 +180,8 @@ export class BargeInDetector {
     this.lastSpeakingAtMs = null;
     this.aboveSinceMs = null;
     this.lastLoudMs = null;
+    this.lastGateOpenAtMs = null;
+    this.rearmUntilMs = 0;
     this.gateOpen = false;
     this.outputEnvelope = 0;
     this.lastUpdateMs = null;
@@ -156,6 +191,7 @@ export class BargeInDetector {
     this.speechStartedAtMs = null;
     this.aboveSinceMs = null;
     this.lastLoudMs = null;
+    this.rearmUntilMs = 0;
     this.gateOpen = false;
   }
 
@@ -232,13 +268,14 @@ export class BargeInDetector {
 
     // Once open, stay open until the user pauses so mid-interrupt speech isn't chopped.
     if (this.gateOpen) {
-      if (micLevel > 0.08) {
+      if (micLevel >= BARGE_IN_KEEP_OPEN_LEVEL) {
         this.lastLoudMs = nowMs;
         this.lastGateOpenAtMs = nowMs;
       } else if (this.lastLoudMs !== null && nowMs - this.lastLoudMs >= BARGE_IN_CLOSE_QUIET_MS) {
         this.gateOpen = false;
         this.aboveSinceMs = null;
         this.lastLoudMs = null;
+        this.rearmUntilMs = nowMs + BARGE_IN_REARM_MS;
         return {
           shouldForward: false,
           justTriggered: false,
@@ -252,7 +289,19 @@ export class BargeInDetector {
         justTriggered: false,
         shouldBufferPreRoll: false,
         echoEnvelope: this.outputEnvelope,
-        threshold: 0.08,
+        threshold: BARGE_IN_KEEP_OPEN_LEVEL,
+      };
+    }
+
+    // Hold closed briefly after closing so echo tails never flicker the gate open/closed.
+    if (nowMs < this.rearmUntilMs) {
+      this.aboveSinceMs = null;
+      return {
+        shouldForward: false,
+        justTriggered: false,
+        shouldBufferPreRoll: false,
+        echoEnvelope: this.outputEnvelope,
+        threshold: 0.99,
       };
     }
 
@@ -274,10 +323,10 @@ export class BargeInDetector {
 
     // Use the peak-hold echo envelope (never instantaneous syllable dips!) plus learned room bleed.
     const baseThreshold =
-      this.outputEnvelope > 0.04
+      this.outputEnvelope > 0.03
         ? Math.max(BARGE_IN_MIN_LEVEL, this.outputEnvelope * BARGE_IN_ECHO_RATIO)
         : BARGE_IN_SILENT_LEVEL;
-    const threshold = Math.min(0.86, Math.max(baseThreshold, this.learnedBleedMargin));
+    const threshold = Math.min(0.92, Math.max(baseThreshold, this.learnedBleedMargin));
 
     if (micLevel >= threshold) {
       if (this.aboveSinceMs === null) {
@@ -305,10 +354,10 @@ export class BargeInDetector {
     }
 
     // Short echo bursts that never sustained past BARGE_IN_HOLD_MS teach the room-bleed margin gently.
-    if (this.aboveSinceMs === null && assistantSpeaking && this.outputEnvelope > 0.12 && micLevel > 0.12) {
-      const candidate = Math.min(0.68, micLevel * 1.35);
+    if (this.aboveSinceMs === null && assistantSpeaking && this.outputEnvelope > 0.08 && micLevel > 0.1) {
+      const candidate = Math.min(0.76, micLevel * 1.42);
       if (candidate > this.learnedBleedMargin) {
-        this.learnedBleedMargin = this.learnedBleedMargin * 0.75 + candidate * 0.25;
+        this.learnedBleedMargin = this.learnedBleedMargin * 0.7 + candidate * 0.3;
       }
     }
     this.aboveSinceMs = null;

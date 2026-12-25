@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { NoteManager, toolNameToKind, type CitationSource, type NoteItem } from "@/lib/live-tools";
+import { NoteManager, toolNameToKind, type CitationSource } from "@/lib/live-tools";
 import { ai } from "@/lib/server-clients";
 import { executeFriendTool } from "@/lib/server-tool-runner";
 
@@ -8,19 +8,7 @@ export const maxDuration = 30;
 
 function hydrateNotes(raw: unknown): NoteManager {
   const manager = new NoteManager();
-  if (!Array.isArray(raw)) return manager;
-  // Replay valid persisted notes so manageNotes stays consistent across serverless calls.
-  for (const item of raw.slice(0, 50)) {
-    if (!item || typeof item !== "object") continue;
-    const obj = item as Partial<NoteItem>;
-    if (typeof obj.text === "string" && obj.text.trim()) {
-      const added = manager.execute("add", obj.text);
-      const last = added.notes[added.notes.length - 1];
-      if (obj.done && last) {
-        manager.execute("complete", undefined, last.id);
-      }
-    }
-  }
+  manager.hydrate(raw);
   return manager;
 }
 
