@@ -1,0 +1,6 @@
+{
+  "name": "Sol",
+  "description": "A minimal real-time voice friend and live speech translator centered on a reactive particle bust over a pure black canvas.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
