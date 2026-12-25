@@ -2,6 +2,14 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  GoogleGenAI,
+  Modality,
+  StartSensitivity,
+  Type,
+  type FunctionDeclaration,
+  type LiveServerMessage,
+} from "@google/genai";
+import {
   LIVE_INPUT_SAMPLE_RATE,
   LIVE_OUTPUT_SAMPLE_RATE,
   computeAudioLevel,
@@ -19,15 +27,22 @@ import {
   type VisualAgentState,
   type VoiceEngineKind,
 } from "@/lib/agent-state";
-import { GROQ_PRESET } from "@/lib/openai-compat";
+import { GROQ_PRESET, type OpenAiMessage } from "@/lib/openai-compat";
 import {
   BargeInDetector,
   FADE_OUT_SEC,
   PreRollBuffer,
   computeNextStartTime,
+  isLikelyEchoTranscript,
   shouldAcceptServerInterrupt,
 } from "@/lib/voice-barge";
-import type { CitationSource } from "@/lib/live-tools";
+import {
+  FRIEND_SYSTEM_INSTRUCTION,
+  FRIEND_TOOL_DECLARATIONS,
+  toolNameToKind,
+  type CitationSource,
+  type NoteItem,
+} from "@/lib/live-tools";
 
 const TURN_SILENCE_MS = 780;
 const PREFS_KEY = "sol_voice_prefs_v1";
@@ -39,6 +54,8 @@ interface StoredPrefs {
   friendVoice?: string;
 }
 
+type LiveSession = Awaited<ReturnType<GoogleGenAI["live"]["connect"]>>;
+
 function loadPrefs(): StoredPrefs {
   if (typeof window === "undefined") return {};
   try {
@@ -47,6 +64,45 @@ function loadPrefs(): StoredPrefs {
   } catch {
     return {};
   }
+}
+
+function mapSchemaType(rawType: string): Type {
+  if (rawType === "NUMBER") return Type.NUMBER;
+  if (rawType === "OBJECT") return Type.OBJECT;
+  return Type.STRING;
+}
+
+const GEMINI_TOOL_DECLARATIONS: FunctionDeclaration[] = FRIEND_TOOL_DECLARATIONS.map((decl) => {
+  const properties: Record<string, { type: Type; description?: string }> = {};
+  for (const [key, prop] of Object.entries(decl.parameters.properties)) {
+    properties[key] = {
+      type: mapSchemaType(prop.type),
+      description: prop.description,
+    };
+  }
+  return {
+    name: decl.name,
+    description: decl.description,
+    parameters: {
+      type: Type.OBJECT,
+      properties,
+      ...(decl.parameters.required ? { required: [...decl.parameters.required] } : {}),
+    },
+  };
+});
+
+function humanizeError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (/API_KEY_INVALID|PERMISSION_DENIED|403|401/i.test(raw)) {
+    return "Please check your GEMINI_API_KEY configuration.";
+  }
+  if (/RESOURCE_EXHAUSTED|429/i.test(raw)) {
+    return "Rate limit reached. Please wait a moment and try again.";
+  }
+  if (/NOT_FOUND|404/i.test(raw)) {
+    return "Live voice model is currently unavailable for this key.";
+  }
+  return raw.slice(0, 180) || "Unable to connect to live voice.";
 }
 
 export interface UseLiveAgentResult {
@@ -146,7 +202,7 @@ export function useLiveAgent(): UseLiveAgentResult {
     }
   }, [engine, customBaseUrl, customModel, friendVoice]);
 
-  const wsRef = useRef<WebSocket | null>(null);
+  const liveSessionRef = useRef<LiveSession | null>(null);
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
@@ -161,6 +217,11 @@ export function useLiveAgent(): UseLiveAgentResult {
   const mutedRef = useRef(false);
   const engineRef = useRef<VoiceEngineKind>(engine);
   const modeRef = useRef<AgentMode>(mode);
+  const customBaseUrlRef = useRef(customBaseUrl);
+  const customModelRef = useRef(customModel);
+  const customApiKeyRef = useRef(customApiKey);
+  const friendVoiceRef = useRef(friendVoice);
+
   const micLevelRef = useRef(0);
   const mouthLevelRef = useRef(-1);
   const meterRafRef = useRef(0);
@@ -175,13 +236,34 @@ export function useLiveAgent(): UseLiveAgentResult {
   const preRollRef = useRef<PreRollBuffer>(new PreRollBuffer(3));
   const silentBase64CacheRef = useRef<Map<number, string>>(new Map());
 
+  // OpenAI-compatible turn state + stateless serverless note list.
+  const historyRef = useRef<OpenAiMessage[]>([]);
+  const notesRef = useRef<NoteItem[]>([]);
+  const pendingTranscriptRef = useRef("");
+  const flushTimerRef = useRef<number | null>(null);
+  const llmAbortRef = useRef<AbortController | null>(null);
+  const assistantSpokenTextRef = useRef("");
+  const assistantOutputUntilMsRef = useRef(0);
+  const triggerOpenAiTurnRef = useRef<(() => Promise<void>) | null>(null);
+
   useEffect(() => {
     engineRef.current = engine;
   }, [engine]);
-
   useEffect(() => {
     modeRef.current = mode;
   }, [mode]);
+  useEffect(() => {
+    customBaseUrlRef.current = customBaseUrl;
+  }, [customBaseUrl]);
+  useEffect(() => {
+    customModelRef.current = customModel;
+  }, [customModel]);
+  useEffect(() => {
+    customApiKeyRef.current = customApiKey;
+  }, [customApiKey]);
+  useEffect(() => {
+    friendVoiceRef.current = friendVoice;
+  }, [friendVoice]);
 
   const getSilentFrameBase64 = useCallback((sampleCount: number): string => {
     const cache = silentBase64CacheRef.current;
@@ -191,6 +273,13 @@ export function useLiveAgent(): UseLiveAgentResult {
       cache.set(sampleCount, cached);
     }
     return cached;
+  }, []);
+
+  const clearFlushTimer = useCallback(() => {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
   }, []);
 
   const ensureTurnGain = useCallback((): GainNode | null => {
@@ -210,7 +299,6 @@ export function useLiveAgent(): UseLiveAgentResult {
     const detachedGain = turnGainRef.current;
     const buffers = Array.from(activeBuffersRef.current);
 
-    // Detach current generation immediately so any arriving chunk gets a clean GainNode at 1.0.
     turnGainRef.current = null;
     activeBuffersRef.current.clear();
     playbackEpochRef.current += 1;
@@ -280,8 +368,20 @@ export function useLiveAgent(): UseLiveAgentResult {
     }
   }, []);
 
+  const interruptLlmTurn = useCallback(() => {
+    assistantSpokenTextRef.current = "";
+    assistantOutputUntilMsRef.current = 0;
+    if (llmAbortRef.current) {
+      llmAbortRef.current.abort();
+      llmAbortRef.current = null;
+      stopPlayback(true);
+    }
+  }, [stopPlayback]);
+
   const teardown = useCallback(
     (nextPhase: SessionPhase = "idle") => {
+      clearFlushTimer();
+      interruptLlmTurn();
       stopPlayback(false);
 
       if (meterRafRef.current) {
@@ -335,14 +435,11 @@ export function useLiveAgent(): UseLiveAgentResult {
       bargeDetectorRef.current.reset();
       preRollRef.current.clear();
 
-      if (wsRef.current) {
-        const socket = wsRef.current;
-        wsRef.current = null;
+      if (liveSessionRef.current) {
+        const s = liveSessionRef.current;
+        liveSessionRef.current = null;
         try {
-          if (socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({ type: "stop" }));
-          }
-          socket.close();
+          s.close();
         } catch {
           // Ignore close errors.
         }
@@ -350,13 +447,14 @@ export function useLiveAgent(): UseLiveAgentResult {
 
       micLevelRef.current = 0;
       lastSpokeAtRef.current = null;
+      pendingTranscriptRef.current = "";
       flushSentRef.current = false;
       setMicActive(false);
       setIsThinking(false);
       setActiveTool(null);
       setPhase(nextPhase);
     },
-    [stopPlayback],
+    [clearFlushTimer, interruptLlmTurn, stopPlayback],
   );
 
   const scheduleAudioChunk = useCallback(
@@ -411,7 +509,6 @@ export function useLiveAgent(): UseLiveAgentResult {
             if (activeBuffersRef.current.size === 0 && playbackEpochRef.current === myEpoch) {
               isSpeakingRef.current = false;
               mouthLevelRef.current = -1;
-              // Preserve outputEnvelope + lastSpeakingAtMs for the post-speech echo tail.
               bargeDetectorRef.current.resetTurnOnly();
               setIsSpeaking(false);
             }
@@ -440,6 +537,189 @@ export function useLiveAgent(): UseLiveAgentResult {
     meterRafRef.current = requestAnimationFrame(loop);
   }, []);
 
+  const triggerOpenAiTurn = useCallback(async () => {
+    clearFlushTimer();
+    const utterance = pendingTranscriptRef.current.trim();
+    pendingTranscriptRef.current = "";
+    if (!utterance || intentionallyStoppedRef.current) return;
+
+    interruptLlmTurn();
+
+    const controller = new AbortController();
+    llmAbortRef.current = controller;
+    assistantSpokenTextRef.current = "";
+    assistantOutputUntilMsRef.current = Date.now() + 800;
+    setIsThinking(true);
+
+    try {
+      const res = await fetch("/api/llm-turn", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          userText: utterance,
+          history: historyRef.current,
+          notes: notesRef.current,
+          voiceName: friendVoiceRef.current,
+          customLlm: {
+            baseUrl: customBaseUrlRef.current,
+            model: customModelRef.current,
+            apiKey: customApiKeyRef.current || undefined,
+          },
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        let msg = `LLM request failed (${res.status})`;
+        try {
+          const errJson = (await res.json()) as { error?: string };
+          if (errJson.error) msg = errJson.error;
+        } catch {
+          // Ignore parse errors.
+        }
+        throw new Error(msg);
+      }
+
+      if (!res.body) {
+        throw new Error("Streaming response body was empty.");
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let remainder = "";
+
+      while (true) {
+        if (controller.signal.aborted) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        const { value, done } = await reader.read();
+        if (done) break;
+
+        remainder += decoder.decode(value, { stream: true });
+        const lines = remainder.split("\n");
+        remainder = lines.pop() ?? "";
+
+        for (const rawLine of lines) {
+          const trimmed = rawLine.trim();
+          if (!trimmed) continue;
+          let evt: Record<string, unknown>;
+          try {
+            evt = JSON.parse(trimmed) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+
+          if (evt.type === "outputTranscript" && typeof evt.text === "string") {
+            assistantSpokenTextRef.current = evt.text;
+            setOutputTranscript(evt.text);
+          } else if (evt.type === "audio" && typeof evt.data === "string") {
+            const approxBytes = Math.floor((evt.data.length * 3) / 4);
+            const chunkMs = (approxBytes / 2 / 24000) * 1000;
+            assistantOutputUntilMsRef.current =
+              Math.max(Date.now(), assistantOutputUntilMsRef.current) + chunkMs;
+            scheduleAudioChunk(evt.data);
+          } else if (evt.type === "tool") {
+            const kind = evt.tool;
+            if (evt.status === "running" && typeof kind === "string") {
+              setActiveTool(kind as ActiveToolKind);
+              setIsThinking(false);
+            } else if (evt.status === "done") {
+              setActiveTool(null);
+              setRippleKey((k) => k + 1);
+            }
+          } else if (evt.type === "sources" && Array.isArray(evt.sources)) {
+            setSources(evt.sources as CitationSource[]);
+          } else if (evt.type === "done") {
+            if (Array.isArray(evt.history)) {
+              historyRef.current = evt.history as OpenAiMessage[];
+            }
+            if (Array.isArray(evt.notes)) {
+              notesRef.current = evt.notes as NoteItem[];
+            }
+            setIsThinking(false);
+          } else if (evt.type === "error" && typeof evt.message === "string") {
+            throw new Error(evt.message);
+          }
+        }
+      }
+    } catch (err) {
+      if (!controller.signal.aborted && !intentionallyStoppedRef.current) {
+        setErrorMessage(err instanceof Error ? err.message : "Custom LLM reply failed.");
+        setIsThinking(false);
+      }
+    } finally {
+      if (llmAbortRef.current === controller) {
+        llmAbortRef.current = null;
+      }
+      setIsThinking(false);
+    }
+  }, [clearFlushTimer, interruptLlmTurn, scheduleAudioChunk]);
+
+  useEffect(() => {
+    triggerOpenAiTurnRef.current = triggerOpenAiTurn;
+  }, [triggerOpenAiTurn]);
+
+  const handleGeminiToolCalls = useCallback(
+    async (
+      activeSession: LiveSession,
+      calls: Array<{ id?: string; name?: string; args?: Record<string, unknown> }>,
+    ) => {
+      const responses: Array<{ id?: string; name?: string; response: Record<string, unknown> }> = [];
+      for (const call of calls) {
+        const name = call.name ?? "";
+        const kind = toolNameToKind(name);
+        setActiveTool(kind);
+        setIsThinking(false);
+
+        try {
+          const res = await fetch("/api/tool", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name,
+              args: call.args ?? {},
+              notes: notesRef.current,
+            }),
+          });
+          const data = (await res.json()) as {
+            result?: Record<string, unknown>;
+            sources?: CitationSource[];
+            notes?: NoteItem[];
+            error?: string;
+          };
+          if (Array.isArray(data.sources) && data.sources.length > 0) {
+            setSources(data.sources);
+          }
+          if (Array.isArray(data.notes)) {
+            notesRef.current = data.notes;
+          }
+          responses.push({
+            id: call.id,
+            name,
+            response: data.result ?? { error: data.error ?? "Tool call failed." },
+          });
+        } catch (err) {
+          responses.push({
+            id: call.id,
+            name,
+            response: {
+              error: err instanceof Error ? err.message : "Tool execution failed.",
+            },
+          });
+        }
+      }
+
+      setActiveTool(null);
+      setRippleKey((k) => k + 1);
+
+      if (!intentionallyStoppedRef.current && liveSessionRef.current === activeSession) {
+        activeSession.sendToolResponse({ functionResponses: responses });
+      }
+    },
+    [],
+  );
+
   const start = useCallback(async () => {
     if (phase === "connecting" || phase === "active") return;
     intentionallyStoppedRef.current = false;
@@ -449,11 +729,35 @@ export function useLiveAgent(): UseLiveAgentResult {
     setSources([]);
     setActiveTool(null);
     setIsThinking(false);
+    historyRef.current = [];
     setPhase("connecting");
 
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error("Microphone access is not available in this browser.");
+      }
+
+      const activeMode = mode;
+      const activeEngine: VoiceEngineKind = activeMode === "talk" ? engine : "gemini-live";
+
+      // Mint a single-use ephemeral token via a standard serverless HTTP route (Vercel-native).
+      const tokenRes = await fetch("/api/live-token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: activeMode,
+          engine: activeEngine,
+          targetLanguageCode,
+          voiceName: activeMode === "talk" ? friendVoice : translateVoice,
+          echoTargetLanguage,
+        }),
+      });
+      const tokenData = (await tokenRes.json()) as {
+        token?: string;
+        error?: string;
+      };
+      if (!tokenRes.ok || !tokenData.token) {
+        throw new Error(tokenData.error || "Unable to start live voice session.");
       }
 
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -484,148 +788,189 @@ export function useLiveAgent(): UseLiveAgentResult {
       if (outputCtx.state === "suspended") await outputCtx.resume();
       startOutputMeter();
 
-      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${protocol}//${window.location.host}/api/live`);
-      wsRef.current = ws;
+      const browserAi = new GoogleGenAI({
+        apiKey: tokenData.token,
+        apiVersion: "v1beta",
+      });
 
-      ws.onopen = () => {
-        ws.send(
-          JSON.stringify({
-            type: "init",
-            mode,
-            engine: mode === "talk" ? engine : "gemini-live",
-            targetLanguageCode,
-            voiceName: mode === "talk" ? friendVoice : translateVoice,
-            echoTargetLanguage,
-            ...(mode === "talk" && engine === "openai-compat"
-              ? {
-                  customLlm: {
-                    baseUrl: customBaseUrl,
-                    model: customModel,
-                    apiKey: customApiKey || undefined,
-                  },
-                }
-              : {}),
-          }),
-        );
-      };
-
-      ws.onmessage = (event) => {
-        let msg: Record<string, unknown>;
-        try {
-          msg = JSON.parse(String(event.data)) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-
-        if (msg.type === "connected" || msg.type === "ready") {
+      const callbacks = {
+        onopen: () => {
           setPhase("active");
           setRippleKey((k) => k + 1);
-          return;
-        }
+        },
+        onmessage: (message: LiveServerMessage) => {
+          if (intentionallyStoppedRef.current) return;
+          const content = message.serverContent;
 
-        if (msg.type === "audio" && typeof msg.data === "string") {
-          scheduleAudioChunk(msg.data);
-          return;
-        }
+          if (activeEngine === "openai-compat") {
+            const assistantActive =
+              llmAbortRef.current !== null || Date.now() < assistantOutputUntilMsRef.current + 750;
 
-        if (msg.type === "thinking") {
-          setIsThinking(Boolean(msg.active));
-          return;
-        }
+            if (content?.interimInputTranscription?.text) {
+              const interimText = content.interimInputTranscription.text.trim();
+              if (assistantActive && isLikelyEchoTranscript(interimText, assistantSpokenTextRef.current)) {
+                return;
+              }
+              if (llmAbortRef.current) interruptLlmTurn();
+              const preview = `${pendingTranscriptRef.current} ${interimText}`.trim();
+              setInputTranscript(preview);
+              setOutputTranscript("");
+              setSources([]);
+            }
 
-        if (msg.type === "inputTranscript" && typeof msg.text === "string") {
-          setInputTranscript(msg.text.trim());
-          setOutputTranscript("");
-          setSources([]);
-          if (!isSpeakingRef.current && engineRef.current === "gemini-live") {
-            setIsThinking(true);
+            if (content?.inputTranscription?.text) {
+              const chunk = content.inputTranscription.text.trim();
+              if (chunk) {
+                if (assistantActive && isLikelyEchoTranscript(chunk, assistantSpokenTextRef.current)) {
+                  return;
+                }
+                if (llmAbortRef.current) interruptLlmTurn();
+                pendingTranscriptRef.current = pendingTranscriptRef.current
+                  ? `${pendingTranscriptRef.current} ${chunk}`
+                  : chunk;
+                setInputTranscript(pendingTranscriptRef.current);
+                setOutputTranscript("");
+                setSources([]);
+                clearFlushTimer();
+                flushTimerRef.current = window.setTimeout(() => {
+                  void triggerOpenAiTurnRef.current?.();
+                }, 760);
+              }
+            }
+            return;
           }
-          return;
-        }
 
-        if (msg.type === "outputTranscript" && typeof msg.text === "string") {
-          setOutputTranscript((prev) => {
-            const incoming = msg.text as string;
-            if (!prev || incoming.startsWith(prev)) return incoming.trim();
-            if (prev.endsWith(incoming)) return prev;
-            return `${prev} ${incoming}`.replace(/\s+/g, " ").trim();
-          });
-          return;
-        }
+          if (content?.inputTranscription?.text) {
+            setInputTranscript(content.inputTranscription.text.trim());
+            setOutputTranscript("");
+            setSources([]);
+            if (!isSpeakingRef.current) {
+              setIsThinking(true);
+            }
+          }
 
-        if (msg.type === "tool") {
-          const kind = msg.tool;
-          const validKinds = new Set([
-            "search",
-            "weather",
-            "time",
-            "news",
-            "math",
-            "currency",
-            "webpage",
-            "notes",
-          ]);
-          if (msg.status === "running" && typeof kind === "string" && validKinds.has(kind)) {
-            setActiveTool(kind as ActiveToolKind);
+          if (content?.outputTranscription?.text) {
+            const incoming = content.outputTranscription.text;
+            setOutputTranscript((prev) => {
+              if (!prev || incoming.startsWith(prev)) return incoming.trim();
+              if (prev.endsWith(incoming)) return prev;
+              return `${prev} ${incoming}`.replace(/\s+/g, " ").trim();
+            });
+          }
+
+          for (const part of content?.modelTurn?.parts ?? []) {
+            if (part.inlineData?.data) {
+              scheduleAudioChunk(part.inlineData.data);
+            }
+          }
+
+          if (content?.interrupted) {
+            if (activeMode === "talk") {
+              const accept = shouldAcceptServerInterrupt(
+                bargeDetectorRef.current.isGateOpen(),
+                bargeDetectorRef.current.getLastGateOpenAtMs(),
+                performance.now(),
+              );
+              if (!accept) return;
+            }
+            stopPlayback(true);
+          }
+
+          if (content?.turnComplete) {
             setIsThinking(false);
-          } else if (msg.status === "done") {
-            setActiveTool(null);
-            setRippleKey((k) => k + 1);
           }
-          return;
-        }
 
-        if (msg.type === "sources" && Array.isArray(msg.sources)) {
-          setSources(msg.sources as CitationSource[]);
-          return;
-        }
-
-        if (msg.type === "interrupted") {
-          if (modeRef.current === "talk" && engineRef.current === "gemini-live") {
-            const accept = shouldAcceptServerInterrupt(
-              bargeDetectorRef.current.isGateOpen(),
-              bargeDetectorRef.current.getLastGateOpenAtMs(),
-              performance.now(),
-            );
-            if (!accept) return;
+          if (
+            activeMode === "talk" &&
+            message.toolCall?.functionCalls &&
+            message.toolCall.functionCalls.length > 0 &&
+            liveSessionRef.current
+          ) {
+            void handleGeminiToolCalls(liveSessionRef.current, message.toolCall.functionCalls);
           }
-          stopPlayback(true);
-          return;
-        }
-
-        if (msg.type === "turnComplete") {
-          setIsThinking(false);
-          return;
-        }
-
-        if (msg.type === "error") {
-          setErrorMessage(
-            typeof msg.message === "string"
-              ? msg.message
-              : "Something went wrong with the live connection.",
-          );
-          teardown("error");
-          return;
-        }
-
-        if (msg.type === "closed" && !intentionallyStoppedRef.current) {
-          teardown("idle");
-        }
+        },
+        onerror: (event: ErrorEvent) => {
+          if (!intentionallyStoppedRef.current) {
+            setErrorMessage(humanizeError(event?.message ?? "Live connection error."));
+            teardown("error");
+          }
+        },
+        onclose: () => {
+          if (!intentionallyStoppedRef.current) {
+            teardown("idle");
+          }
+        },
       };
 
-      ws.onerror = () => {
-        if (!intentionallyStoppedRef.current) {
-          setErrorMessage("Could not reach the live voice server.");
-          teardown("error");
-        }
-      };
+      const connected =
+        activeMode === "translate"
+          ? await browserAi.live.connect({
+              model: "gemini-4-live-translate",
+              config: {
+                responseModalities: [Modality.AUDIO],
+                inputAudioTranscription: {},
+                outputAudioTranscription: {},
+                translationConfig: {
+                  targetLanguageCode,
+                  echoTargetLanguage,
+                },
+                ...(translateVoice
+                  ? {
+                      speechConfig: {
+                        voiceConfig: {
+                          prebuiltVoiceConfig: { voiceName: translateVoice },
+                        },
+                      },
+                    }
+                  : {}),
+              },
+              callbacks,
+            })
+          : activeEngine === "openai-compat"
+            ? await browserAi.live.connect({
+                model: "gemini-3.5-transcribe-live",
+                config: {
+                  responseModalities: [Modality.TEXT],
+                  inputAudioTranscription: {
+                    languageCodes: [],
+                  },
+                },
+                callbacks,
+              })
+            : await browserAi.live.connect({
+                model: "gemini-4-live",
+                config: {
+                  responseModalities: [Modality.AUDIO],
+                  realtimeInputConfig: {
+                    automaticActivityDetection: {
+                      startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
+                      prefixPaddingMs: 140,
+                      silenceDurationMs: 650,
+                    },
+                  },
+                  inputAudioTranscription: {},
+                  outputAudioTranscription: {},
+                  speechConfig: {
+                    voiceConfig: {
+                      prebuiltVoiceConfig: {
+                        voiceName: friendVoice ?? DEFAULT_FRIEND_VOICE,
+                      },
+                    },
+                  },
+                  systemInstruction: FRIEND_SYSTEM_INSTRUCTION,
+                  tools: [{ functionDeclarations: GEMINI_TOOL_DECLARATIONS }],
+                },
+                callbacks,
+              });
 
-      ws.onclose = () => {
-        if (!intentionallyStoppedRef.current && wsRef.current === ws) {
-          teardown("idle");
-        }
-      };
+      if (intentionallyStoppedRef.current) {
+        connected.close();
+        return;
+      }
+
+      liveSessionRef.current = connected;
+      setPhase("active");
+      setRippleKey((k) => k + 1);
 
       const sourceNode = inputCtx.createMediaStreamSource(stream);
       const processor = inputCtx.createScriptProcessor(2048, 1, 1);
@@ -653,11 +998,10 @@ export function useLiveAgent(): UseLiveAgentResult {
         const level = computeAudioLevel(pcmSamples);
         const nowMs = performance.now();
         const frameBase64 = float32ToPcm16Base64(pcmSamples);
-        const socket = wsRef.current;
+        const activeLive = liveSessionRef.current;
 
         // In Talk mode, guard outbound mic audio with a peak-hold echo envelope gate
         // so laptop/phone/Bluetooth speaker bleed never leaks through or cuts Sol off.
-        // Only elevated candidate speech frames enter the pre-roll buffer.
         let forwardRealAudio = true;
         if (modeRef.current === "talk") {
           const outCtx = outputCtxRef.current;
@@ -679,23 +1023,20 @@ export function useLiveAgent(): UseLiveAgentResult {
               preRollRef.current.clear();
             }
           } else if (decision.justTriggered) {
-            // Human clearly interrupted mid-sentence!
             if (engineRef.current === "openai-compat") {
-              stopPlayback(true);
-              if (socket && socket.readyState === WebSocket.OPEN) {
-                socket.send(JSON.stringify({ type: "interrupt" }));
-              }
+              interruptLlmTurn();
             }
             const preFrames = preRollRef.current.drain();
-            if (socket && socket.readyState === WebSocket.OPEN) {
+            if (activeLive) {
               for (const pf of preFrames) {
-                socket.send(JSON.stringify({ type: "audio", data: pf }));
+                activeLive.sendRealtimeInput({
+                  audio: { data: pf, mimeType: "audio/pcm;rate=16000" },
+                });
               }
             }
           }
         }
 
-        // Reflect effective user mic level on particles (ignoring gated speaker echo).
         micLevelRef.current = forwardRealAudio ? level : 0;
 
         if (forwardRealAudio && level > 0.08) {
@@ -715,21 +1056,20 @@ export function useLiveAgent(): UseLiveAgentResult {
           !isSpeakingRef.current &&
           lastSpokeAtRef.current !== null &&
           !flushSentRef.current &&
+          pendingTranscriptRef.current.trim().length > 0 &&
           nowMs - lastSpokeAtRef.current >= TURN_SILENCE_MS
         ) {
           flushSentRef.current = true;
-          if (socket && socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({ type: "flushTurn" }));
-          }
+          void triggerOpenAiTurnRef.current?.();
         }
 
-        if (socket && socket.readyState === WebSocket.OPEN) {
-          socket.send(
-            JSON.stringify({
-              type: "audio",
+        if (activeLive) {
+          activeLive.sendRealtimeInput({
+            audio: {
               data: forwardRealAudio ? frameBase64 : getSilentFrameBase64(pcmSamples.length),
-            }),
-          );
+              mimeType: "audio/pcm;rate=16000",
+            },
+          });
         }
       };
 
@@ -740,9 +1080,7 @@ export function useLiveAgent(): UseLiveAgentResult {
       const msg =
         err instanceof DOMException && err.name === "NotAllowedError"
           ? "Microphone permission was denied. Allow mic access to talk."
-          : err instanceof Error
-            ? err.message
-            : "Unable to start voice session.";
+          : humanizeError(err);
       setErrorMessage(msg);
       teardown("error");
     }
@@ -750,9 +1088,6 @@ export function useLiveAgent(): UseLiveAgentResult {
     phase,
     mode,
     engine,
-    customBaseUrl,
-    customModel,
-    customApiKey,
     targetLanguageCode,
     friendVoice,
     translateVoice,
@@ -760,6 +1095,9 @@ export function useLiveAgent(): UseLiveAgentResult {
     startOutputMeter,
     scheduleAudioChunk,
     stopPlayback,
+    clearFlushTimer,
+    interruptLlmTurn,
+    handleGeminiToolCalls,
     getSilentFrameBase64,
     teardown,
   ]);

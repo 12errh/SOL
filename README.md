@@ -55,6 +55,17 @@ A minimal real-time voice friend and live speech-to-speech translator centered o
    npm start
    ```
 
+## Deploy to Vercel
+
+Sol works natively on **Vercel** with no custom WebSocket server required:
+
+- **`/api/live-token`** mints a single-use, short-lived ephemeral token so the browser connects directly to Gemini Live (`gemini-4-live`, `gemini-4-live-translate`, `gemini-3.5-transcribe-live`) without ever exposing `GEMINI_API_KEY`.
+- **`/api/tool`** runs all 8 tools (`searchWeb`, `getNewsHeadlines`, `getWeather`, `getCurrentTime`, `calculate`, `convertCurrency`, `readWebPage`, `manageNotes`) on serverless functions.
+- **`/api/llm-turn`** streams OpenAI-compatible LLM replies (e.g. Groq `openai/gpt-oss-120b`) and TTS PCM audio over HTTP NDJSON with instant abort on interruption.
+- **`/api/voice-preview`** returns cached WAV voice demos.
+
+To deploy: push this repo to GitHub, import it into Vercel, set `GEMINI_API_KEY` (and optionally `GROQ_API_KEY`) in **Project Settings → Environment Variables**, and deploy.
+
 ## Environment Variables
 
 | Variable | Required | Description |
