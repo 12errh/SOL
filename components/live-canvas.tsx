@@ -4,10 +4,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  ArrowUp,
   AudioLines,
   Captions,
   Check,
-  ChevronDown,
   Loader2,
   Mic,
   MicOff,
@@ -21,35 +21,31 @@ import { TasksDrawer } from "@/components/tasks-drawer";
 import { useLiveAgent } from "@/hooks/use-live-agent";
 import {
   PRESET_VOICES,
-  TRANSLATION_LANGUAGES,
-  getLanguageLabel,
   getStateCaption,
 } from "@/lib/agent-state";
 import { GROQ_PRESET } from "@/lib/openai-compat";
 
 type SettingsTab = "voice" | "brain";
+type DockMode = "call" | "chat";
 
 export function LiveCanvas() {
   const agent = useLiveAgent();
+  const [dockMode, setDockMode] = useState<DockMode>("call");
   const [showCaptions, setShowCaptions] = useState(true);
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("voice");
+  const [promptText, setPromptText] = useState("");
   const [previewingVoice, setPreviewingVoice] = useState<string | null>(null);
   const [loadingPreview, setLoadingPreview] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
   const popoverRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const previewCacheRef = useRef<Map<string, string>>(new Map());
 
   const isLive = agent.phase === "active" || agent.phase === "connecting";
-  const targetLabel = getLanguageLabel(agent.targetLanguageCode);
-  const stateCaption = getStateCaption(
-    agent.visualState,
-    agent.mode,
-    agent.activeTool,
-    targetLabel,
-  );
+  const stateCaption = getStateCaption(agent.visualState, agent.activeTool);
 
   const stopPreview = useCallback(() => {
     if (previewAudioRef.current) {
@@ -150,11 +146,31 @@ export function LiveCanvas() {
     };
   }, [popoverOpen]);
 
-  // Reset to Voice tab when switching into Translate mode.
-  const effectiveTab: SettingsTab = agent.mode === "translate" ? "voice" : settingsTab;
+  useEffect(() => {
+    if (dockMode !== "chat") return;
+    const id = window.setTimeout(() => {
+      inputRef.current?.focus();
+    }, 180);
+    return () => window.clearTimeout(id);
+  }, [dockMode]);
 
-  const activeCaption =
-    agent.outputTranscript || (agent.phase === "active" ? agent.inputTranscript : "");
+  const handleSubmitPrompt = useCallback(
+    (event: React.FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      if (dockMode !== "chat") return;
+      const trimmed = promptText.trim();
+      if (!trimmed || agent.isSendingText) return;
+      setPromptText("");
+      setShowCaptions(true);
+      setPopoverOpen(false);
+      void agent.sendTextPrompt(trimmed);
+    },
+    [agent, dockMode, promptText],
+  );
+
+  const isChatMode = dockMode === "chat";
+  const activeCaption = agent.outputTranscript || agent.inputTranscript;
+  const hasPrompt = promptText.trim().length > 0;
 
   return (
     <main className="relative h-dvh w-screen overflow-hidden bg-black text-white select-none">
@@ -229,12 +245,12 @@ export function LiveCanvas() {
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 4 }}
               transition={{ duration: 0.2 }}
-              className="pointer-events-auto flex max-w-lg flex-col items-center gap-1.5 text-center"
+              className="pointer-events-auto flex max-w-xl flex-col items-center gap-1.5 px-2 text-center"
             >
-              <p className="line-clamp-2 text-[14px] leading-relaxed text-white/82 drop-shadow-[0_2px_12px_rgba(0,0,0,0.9)]">
+              <p className="line-clamp-3 text-[14px] leading-relaxed text-white/85 drop-shadow-[0_2px_12px_rgba(0,0,0,0.9)]">
                 {activeCaption}
               </p>
-              {agent.sources.length > 0 && agent.mode === "talk" && (
+              {agent.sources.length > 0 && (
                 <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[11px] text-white/45">
                   {agent.sources.slice(0, 3).map((src, idx) => (
                     <span key={src.url} className="inline-flex items-center gap-2">
@@ -272,34 +288,6 @@ export function LiveCanvas() {
           )}
         </AnimatePresence>
 
-        {/* Mobile-only compact language selector above the dock in Translate mode */}
-        {agent.mode === "translate" && (
-          <div className="pointer-events-auto relative flex items-center sm:hidden">
-            <label htmlFor="target-language-mobile" className="sr-only">
-              Target language
-            </label>
-            <select
-              id="target-language-mobile"
-              value={agent.targetLanguageCode}
-              onChange={(e) => {
-                agent.setTargetLanguageCode(e.target.value);
-                if (isLive) agent.stop();
-              }}
-              className="h-9 cursor-pointer appearance-none rounded-full border border-white/12 bg-black/75 pl-3.5 pr-8 text-[13px] text-white/90 backdrop-blur-xl transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
-            >
-              {TRANSLATION_LANGUAGES.map((lang) => (
-                <option key={lang.code} value={lang.code}>
-                  {lang.label}
-                </option>
-              ))}
-            </select>
-            <ChevronDown
-              aria-hidden="true"
-              className="pointer-events-none absolute right-2.5 h-3.5 w-3.5 text-white/50"
-            />
-          </div>
-        )}
-
         {/* Voice & Brain preference popover */}
         <div ref={popoverRef} className="pointer-events-auto relative flex flex-col items-end">
           <AnimatePresence>
@@ -313,75 +301,45 @@ export function LiveCanvas() {
                 transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
                 className="absolute bottom-full right-0 mb-3 w-[300px] max-w-[calc(100vw-32px)] rounded-2xl border border-white/12 bg-black/94 p-2.5 backdrop-blur-xl"
               >
-                {/* Voice | Brain tab switch (Talk mode shows both; Translate focuses on Voice) */}
-                {agent.mode === "talk" ? (
-                  <div
-                    role="tablist"
-                    aria-label="Settings sections"
-                    className="mb-2 grid grid-cols-2 gap-1 rounded-xl bg-white/[0.05] p-0.5"
+                {/* Voice | Brain tab switch */}
+                <div
+                  role="tablist"
+                  aria-label="Settings sections"
+                  className="mb-2 grid grid-cols-2 gap-1 rounded-xl bg-white/[0.05] p-0.5"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsTab === "voice"}
+                    onClick={() => setSettingsTab("voice")}
+                    className={`h-8 rounded-[10px] text-[12px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
+                      settingsTab === "voice"
+                        ? "bg-white/14 text-white"
+                        : "text-white/50 hover:text-white/85"
+                    }`}
                   >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={effectiveTab === "voice"}
-                      onClick={() => setSettingsTab("voice")}
-                      className={`h-8 rounded-[10px] text-[12px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
-                        effectiveTab === "voice"
-                          ? "bg-white/14 text-white"
-                          : "text-white/50 hover:text-white/85"
-                      }`}
-                    >
-                      Voice
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={effectiveTab === "brain"}
-                      onClick={() => setSettingsTab("brain")}
-                      className={`h-8 rounded-[10px] text-[12px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
-                        effectiveTab === "brain"
-                          ? "bg-white/14 text-white"
-                          : "text-white/50 hover:text-white/85"
-                      }`}
-                    >
-                      Brain
-                    </button>
-                  </div>
-                ) : (
-                  <div className="mb-1 px-2 py-1 text-[11px] font-medium text-white/45">
-                    Translation voice
-                  </div>
-                )}
+                    Voice
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsTab === "brain"}
+                    onClick={() => setSettingsTab("brain")}
+                    className={`h-8 rounded-[10px] text-[12px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
+                      settingsTab === "brain"
+                        ? "bg-white/14 text-white"
+                        : "text-white/50 hover:text-white/85"
+                    }`}
+                  >
+                    Brain
+                  </button>
+                </div>
 
-                {effectiveTab === "voice" ? (
+                {settingsTab === "voice" ? (
                   <div>
-                    {agent.mode === "translate" && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          agent.setTranslateVoice(null);
-                          setPopoverOpen(false);
-                        }}
-                        className="mb-0.5 flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-[13px] transition-colors hover:bg-white/8 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/50"
-                      >
-                        <span>
-                          <span className="block font-medium text-white/90">Mirror speaker</span>
-                          <span className="block text-[11px] text-white/45">
-                            Keep the original tone
-                          </span>
-                        </span>
-                        {agent.translateVoice === null && (
-                          <Check className="h-3.5 w-3.5 shrink-0 text-white/80" />
-                        )}
-                      </button>
-                    )}
-
                     <div className="flex flex-col gap-0.5">
                       {PRESET_VOICES.map((voice) => {
-                        const selected =
-                          agent.mode === "talk"
-                            ? agent.friendVoice === voice.id
-                            : agent.translateVoice === voice.id;
+                        const selected = agent.friendVoice === voice.id;
                         const isPlaying = previewingVoice === voice.id;
                         const isLoading = loadingPreview === voice.id;
 
@@ -395,11 +353,7 @@ export function LiveCanvas() {
                             <button
                               type="button"
                               onClick={() => {
-                                if (agent.mode === "talk") {
-                                  agent.setFriendVoice(voice.id);
-                                } else {
-                                  agent.setTranslateVoice(voice.id);
-                                }
+                                agent.setFriendVoice(voice.id);
                                 void playVoicePreview(voice.id);
                               }}
                               className="flex flex-1 items-center justify-between rounded-lg px-1.5 py-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/50"
@@ -448,22 +402,6 @@ export function LiveCanvas() {
                       <p role="alert" className="mt-2 px-2 text-[11px] text-white/60">
                         {previewError}
                       </p>
-                    )}
-
-                    {agent.mode === "translate" && (
-                      <div className="mt-2 border-t border-white/10 pt-1.5">
-                        <button
-                          type="button"
-                          onClick={() => agent.setEchoTargetLanguage(!agent.echoTargetLanguage)}
-                          aria-pressed={agent.echoTargetLanguage}
-                          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-[12px] text-white/70 transition-colors hover:bg-white/8 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/50"
-                        >
-                          <span>Echo target language</span>
-                          <span className="text-[11px] text-white/55">
-                            {agent.echoTargetLanguage ? "On" : "Off"}
-                          </span>
-                        </button>
-                      </div>
                     )}
                   </div>
                 ) : (
@@ -582,146 +520,164 @@ export function LiveCanvas() {
             )}
           </AnimatePresence>
 
-          {/* Compact floating control dock */}
-          <div className="flex max-w-[calc(100vw-24px)] items-center gap-1 rounded-full border border-white/12 bg-black/70 p-1.5 backdrop-blur-xl">
-            {/* Mode switch: Talk | Translate */}
+          {/* Compact floating pill dock that smoothly grows into the minimal chat bar */}
+          <motion.form
+            layout
+            transition={{ type: "spring", stiffness: 360, damping: 32, mass: 0.85 }}
+            onSubmit={handleSubmitPrompt}
+            className="flex max-w-[calc(100vw-24px)] items-center gap-1 rounded-full border border-white/12 bg-black/75 p-1.5 backdrop-blur-xl transition-colors focus-within:border-white/25"
+          >
+            {/* 2-option segmented toggle pill: Call (default) | Chat */}
             <div
               role="radiogroup"
-              aria-label="Conversation mode"
-              className="flex items-center rounded-full bg-white/[0.04] p-0.5"
+              aria-label="Interaction mode"
+              className="relative flex shrink-0 items-center rounded-full bg-white/[0.04] p-0.5"
             >
-              <button
-                type="button"
-                role="radio"
-                aria-checked={agent.mode === "talk"}
-                onClick={() => {
-                  agent.setMode("talk");
-                  setPopoverOpen(false);
-                }}
-                className={`h-9 whitespace-nowrap rounded-full px-3.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
-                  agent.mode === "talk"
-                    ? "bg-white/14 text-white"
-                    : "text-white/50 hover:text-white/85"
-                }`}
-              >
-                Talk
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={agent.mode === "translate"}
-                onClick={() => {
-                  agent.setMode("translate");
-                  setPopoverOpen(false);
-                }}
-                className={`h-9 whitespace-nowrap rounded-full px-3.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
-                  agent.mode === "translate"
-                    ? "bg-white/14 text-white"
-                    : "text-white/50 hover:text-white/85"
-                }`}
-              >
-                Translate
-              </button>
+              {(["call", "chat"] as const).map((option) => {
+                const selected = dockMode === option;
+                return (
+                  <button
+                    key={option}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => {
+                      setDockMode(option);
+                      setPopoverOpen(false);
+                    }}
+                    className={`relative z-10 h-9 whitespace-nowrap rounded-full px-3.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
+                      selected ? "text-white" : "text-white/50 hover:text-white/85"
+                    }`}
+                  >
+                    {selected && (
+                      <motion.span
+                        layoutId="dock-mode-indicator"
+                        transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                        aria-hidden="true"
+                        className="absolute inset-0 -z-10 rounded-full bg-white/14"
+                      />
+                    )}
+                    {option === "call" ? "Call" : "Chat"}
+                  </button>
+                );
+              })}
             </div>
 
-            {/* Desktop inline target language picker — shown only in Live Translate mode */}
-            {agent.mode === "translate" && (
-              <div className="relative hidden items-center sm:flex">
-                <label htmlFor="target-language" className="sr-only">
-                  Target language
-                </label>
-                <select
-                  id="target-language"
-                  value={agent.targetLanguageCode}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    agent.setTargetLanguageCode(next);
-                    if (isLive) agent.stop();
-                  }}
-                  className="h-9 max-w-[116px] cursor-pointer appearance-none truncate rounded-full bg-transparent pl-2.5 pr-6 text-[13px] text-white/85 transition-colors hover:bg-white/6 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60"
+            {/* Smoothly expanding minimal chat bar when Chat is toggled */}
+            <AnimatePresence initial={false}>
+              {isChatMode && (
+                <motion.div
+                  key="chat-expand"
+                  initial={{ width: 0, opacity: 0 }}
+                  animate={{ width: "auto", opacity: 1 }}
+                  exit={{ width: 0, opacity: 0 }}
+                  transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+                  className="overflow-hidden"
                 >
-                  {TRANSLATION_LANGUAGES.map((lang) => (
-                    <option key={lang.code} value={lang.code}>
-                      {lang.label}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown
-                  aria-hidden="true"
-                  className="pointer-events-none absolute right-1.5 h-3.5 w-3.5 text-white/45"
-                />
-              </div>
-            )}
+                  <div className="flex w-[clamp(140px,40vw,260px)] items-center gap-1 pl-2 pr-0.5">
+                    <label htmlFor="sol-prompt-input" className="sr-only">
+                      Message Sol
+                    </label>
+                    <input
+                      ref={inputRef}
+                      id="sol-prompt-input"
+                      type="text"
+                      value={promptText}
+                      onChange={(e) => setPromptText(e.target.value)}
+                      placeholder={isLive ? "Type to Sol..." : "Ask Sol anything..."}
+                      autoComplete="off"
+                      className="h-9 min-w-0 flex-1 bg-transparent text-[13.5px] text-white/92 placeholder:text-white/35 focus:outline-none select-text"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!hasPrompt || agent.isSendingText}
+                      aria-label="Send prompt"
+                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-all duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/70 ${
+                        hasPrompt || agent.isSendingText
+                          ? "bg-white text-black hover:bg-white/90"
+                          : "bg-white/[0.08] text-white/35"
+                      } disabled:cursor-default`}
+                    >
+                      {agent.isSendingText ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <ArrowUp className="h-4 w-4" />
+                      )}
+                    </button>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
 
-            <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-white/10" />
+            <span aria-hidden="true" className="mx-0.5 h-4 w-px shrink-0 bg-white/10" />
 
-            {/* Mute toggle (visible when session is live) */}
+            {/* Mute toggle (visible whenever a live voice session is running) */}
             {isLive && (
-              <button
+              <motion.button
+                layout
                 type="button"
                 onClick={agent.toggleMute}
                 aria-label={agent.muted ? "Unmute microphone" : "Mute microphone"}
                 aria-pressed={agent.muted}
-                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
                   agent.muted
                     ? "bg-white/12 text-white"
                     : "text-white/65 hover:bg-white/8 hover:text-white"
                 }`}
               >
                 {agent.muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-              </button>
+              </motion.button>
             )}
 
-            {/* Primary Call / Hangup button */}
-            <button
-              type="button"
-              onClick={isLive ? agent.stop : () => void agent.start()}
-              aria-label={
-                isLive
-                  ? "End conversation"
-                  : agent.mode === "translate"
-                    ? `Start translating to ${targetLabel}`
-                    : "Start talking"
-              }
-              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
-                isLive
-                  ? "bg-white/14 text-white ring-1 ring-white/25 hover:bg-white/22"
-                  : "bg-white text-black hover:bg-white/90"
-              }`}
-            >
-              {isLive ? <PhoneOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-            </button>
+            {/* Primary Call / Hangup button (shown in Call mode, or while live so you can always hang up) */}
+            {(!isChatMode || isLive) && (
+              <motion.button
+                layout
+                type="button"
+                onClick={isLive ? agent.stop : () => void agent.start()}
+                aria-label={isLive ? "End conversation" : "Start talking"}
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
+                  isLive
+                    ? "bg-white/14 text-white ring-1 ring-white/25 hover:bg-white/22"
+                    : "bg-white text-black hover:bg-white/90"
+                }`}
+              >
+                {isLive ? <PhoneOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+              </motion.button>
+            )}
 
             {/* Caption toggle */}
-            <button
+            <motion.button
+              layout
               type="button"
               onClick={() => setShowCaptions((prev) => !prev)}
               aria-label={showCaptions ? "Hide captions" : "Show captions"}
               aria-pressed={showCaptions}
-              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
                 showCaptions
                   ? "text-white/85 hover:bg-white/8"
                   : "text-white/35 hover:bg-white/8 hover:text-white/75"
               }`}
             >
               <Captions className="h-4 w-4" />
-            </button>
+            </motion.button>
 
             {/* Voice & Brain settings popover trigger */}
-            <button
+            <motion.button
+              layout
               type="button"
               onClick={() => setPopoverOpen((prev) => !prev)}
               aria-label="Voice and Brain settings"
               aria-expanded={popoverOpen}
-              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/60 ${
                 popoverOpen
                   ? "bg-white/12 text-white"
                   : "text-white/55 hover:bg-white/8 hover:text-white"
               }`}
             >
               <AudioLines className="h-4 w-4" />
-            </button>
-          </div>
+            </motion.button>
+          </motion.form>
         </div>
       </div>
     </main>

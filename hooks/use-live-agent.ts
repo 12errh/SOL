@@ -19,10 +19,8 @@ import {
 } from "@/lib/audio-utils";
 import {
   DEFAULT_FRIEND_VOICE,
-  DEFAULT_TARGET_LANGUAGE,
   resolveParticleState,
   type ActiveToolKind,
-  type AgentMode,
   type SessionPhase,
   type VisualAgentState,
   type VoiceEngineKind,
@@ -116,17 +114,13 @@ function humanizeError(err: unknown): string {
 
 export interface UseLiveAgentResult {
   phase: SessionPhase;
-  mode: AgentMode;
   engine: VoiceEngineKind;
   customBaseUrl: string;
   customModel: string;
   customApiKey: string;
   visualState: VisualAgentState;
   muted: boolean;
-  targetLanguageCode: string;
   friendVoice: string;
-  translateVoice: string | null;
-  echoTargetLanguage: boolean;
   activeTool: ActiveToolKind;
   inputTranscript: string;
   outputTranscript: string;
@@ -135,23 +129,21 @@ export interface UseLiveAgentResult {
   notesUpdatedKey: number;
   errorMessage: string | null;
   rippleKey: number;
+  isSendingText: boolean;
   micLevelRef: React.RefObject<number>;
   mouthLevelRef: React.RefObject<number>;
-  setMode: (next: AgentMode) => void;
   setEngine: (next: VoiceEngineKind) => void;
   setCustomBaseUrl: (url: string) => void;
   setCustomModel: (model: string) => void;
   setCustomApiKey: (key: string) => void;
   applyGroqPreset: () => void;
-  setTargetLanguageCode: (code: string) => void;
   setFriendVoice: (voice: string) => void;
-  setTranslateVoice: (voice: string | null) => void;
-  setEchoTargetLanguage: (echo: boolean) => void;
   addNote: (text: string) => void;
   toggleNote: (id: number) => void;
   removeNote: (id: number) => void;
   clearCompletedNotes: () => void;
   toggleMute: () => void;
+  sendTextPrompt: (text: string) => Promise<void>;
   start: () => Promise<void>;
   stop: () => void;
   clearError: () => void;
@@ -159,20 +151,17 @@ export interface UseLiveAgentResult {
 
 export function useLiveAgent(): UseLiveAgentResult {
   const [phase, setPhase] = useState<SessionPhase>("idle");
-  const [mode, setModeState] = useState<AgentMode>("talk");
   const [engine, setEngineState] = useState<VoiceEngineKind>("gemini-live");
   const [customBaseUrl, setCustomBaseUrl] = useState<string>(GROQ_PRESET.baseUrl);
   const [customModel, setCustomModel] = useState<string>(GROQ_PRESET.model);
   // Custom provider API key stays strictly in memory for the current session.
   const [customApiKey, setCustomApiKey] = useState("");
   const [muted, setMuted] = useState(false);
-  const [targetLanguageCode, setTargetLanguageCode] = useState(DEFAULT_TARGET_LANGUAGE);
   const [friendVoice, setFriendVoice] = useState(DEFAULT_FRIEND_VOICE);
-  const [translateVoice, setTranslateVoice] = useState<string | null>(null);
-  const [echoTargetLanguage, setEchoTargetLanguage] = useState(false);
   const [activeTool, setActiveTool] = useState<ActiveToolKind>(null);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isThinking, setIsThinking] = useState(false);
+  const [isSendingText, setIsSendingText] = useState(false);
   const [micActive, setMicActive] = useState(false);
   const [inputTranscript, setInputTranscript] = useState("");
   const [outputTranscript, setOutputTranscript] = useState("");
@@ -257,7 +246,6 @@ export function useLiveAgent(): UseLiveAgentResult {
   const nextStartTimeRef = useRef(0);
   const mutedRef = useRef(false);
   const engineRef = useRef<VoiceEngineKind>(engine);
-  const modeRef = useRef<AgentMode>(mode);
   const customBaseUrlRef = useRef(customBaseUrl);
   const customModelRef = useRef(customModel);
   const customApiKeyRef = useRef(customApiKey);
@@ -280,8 +268,10 @@ export function useLiveAgent(): UseLiveAgentResult {
   const preRollRef = useRef<PreRollBuffer>(new PreRollBuffer(3));
   const silentBase64CacheRef = useRef<Map<number, string>>(new Map());
 
-  // OpenAI-compatible turn state + persistent serverless note list.
+  // OpenAI-compatible turn state + idle Gemini Interactions API chat state.
   const historyRef = useRef<OpenAiMessage[]>([]);
+  const previousInteractionIdRef = useRef<string | undefined>(undefined);
+  const chatAbortRef = useRef<AbortController | null>(null);
   const pendingTranscriptRef = useRef("");
   const flushTimerRef = useRef<number | null>(null);
   const llmAbortRef = useRef<AbortController | null>(null);
@@ -320,9 +310,6 @@ export function useLiveAgent(): UseLiveAgentResult {
   useEffect(() => {
     engineRef.current = engine;
   }, [engine]);
-  useEffect(() => {
-    modeRef.current = mode;
-  }, [mode]);
   useEffect(() => {
     customBaseUrlRef.current = customBaseUrl;
   }, [customBaseUrl]);
@@ -446,11 +433,16 @@ export function useLiveAgent(): UseLiveAgentResult {
   const interruptLlmTurn = useCallback(() => {
     assistantSpokenTextRef.current = "";
     assistantOutputUntilMsRef.current = 0;
+    if (chatAbortRef.current) {
+      chatAbortRef.current.abort();
+      chatAbortRef.current = null;
+    }
     if (llmAbortRef.current) {
       llmAbortRef.current.abort();
       llmAbortRef.current = null;
       stopPlayback(true);
     }
+    setIsSendingText(false);
   }, [stopPlayback]);
 
   const teardown = useCallback(
@@ -825,19 +817,15 @@ export function useLiveAgent(): UseLiveAgentResult {
         throw new Error("Microphone access is not available in this browser.");
       }
 
-      const activeMode = mode;
-      const activeEngine: VoiceEngineKind = activeMode === "talk" ? engine : "gemini-live";
+      const activeEngine: VoiceEngineKind = engine;
 
       // Mint a single-use ephemeral token via a standard serverless HTTP route (Vercel-native).
       const tokenRes = await fetch("/api/live-token", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          mode: activeMode,
           engine: activeEngine,
-          targetLanguageCode,
-          voiceName: activeMode === "talk" ? friendVoice : translateVoice,
-          echoTargetLanguage,
+          voiceName: friendVoice,
         }),
       });
       const tokenData = (await tokenRes.json()) as {
@@ -946,21 +934,19 @@ export function useLiveAgent(): UseLiveAgentResult {
           if (content?.inputTranscription?.text) {
             const heard = content.inputTranscription.text.trim();
             if (heard) {
-              if (activeMode === "talk") {
-                const assistantBusy =
-                  isSpeakingRef.current ||
-                  serverTurnActiveRef.current ||
-                  Date.now() < assistantOutputUntilMsRef.current + 900;
-                const allow = shouldAcceptVoiceInterruption({
-                  assistantBusy,
-                  gateOpen: bargeDetectorRef.current.isGateOpen(),
-                  lastGateOpenAtMs: bargeDetectorRef.current.getLastGateOpenAtMs(),
-                  nowMs: performance.now(),
-                  heardText: heard,
-                  assistantSpokenText: assistantSpokenTextRef.current,
-                });
-                if (!allow) return;
-              }
+              const assistantBusy =
+                isSpeakingRef.current ||
+                serverTurnActiveRef.current ||
+                Date.now() < assistantOutputUntilMsRef.current + 900;
+              const allow = shouldAcceptVoiceInterruption({
+                assistantBusy,
+                gateOpen: bargeDetectorRef.current.isGateOpen(),
+                lastGateOpenAtMs: bargeDetectorRef.current.getLastGateOpenAtMs(),
+                nowMs: performance.now(),
+                heardText: heard,
+                assistantSpokenText: assistantSpokenTextRef.current,
+              });
+              if (!allow) return;
               setInputTranscript(heard);
               setOutputTranscript("");
               setSources([]);
@@ -997,14 +983,12 @@ export function useLiveAgent(): UseLiveAgentResult {
           }
 
           if (content?.interrupted) {
-            if (activeMode === "talk") {
-              const accept = shouldAcceptServerInterrupt(
-                bargeDetectorRef.current.isGateOpen(),
-                bargeDetectorRef.current.getLastGateOpenAtMs(),
-                performance.now(),
-              );
-              if (!accept) return;
-            }
+            const accept = shouldAcceptServerInterrupt(
+              bargeDetectorRef.current.isGateOpen(),
+              bargeDetectorRef.current.getLastGateOpenAtMs(),
+              performance.now(),
+            );
+            if (!accept) return;
             clearServerTurnActive();
             stopPlayback(true);
           }
@@ -1015,7 +999,6 @@ export function useLiveAgent(): UseLiveAgentResult {
           }
 
           if (
-            activeMode === "talk" &&
             message.toolCall?.functionCalls &&
             message.toolCall.functionCalls.length > 0 &&
             liveSessionRef.current
@@ -1038,65 +1021,42 @@ export function useLiveAgent(): UseLiveAgentResult {
       };
 
       const connected =
-        activeMode === "translate"
+        activeEngine === "openai-compat"
           ? await browserAi.live.connect({
-              model: "gemini-4-live-translate",
+              model: "gemini-3.5-transcribe-live",
               config: {
-                responseModalities: [Modality.AUDIO],
-                inputAudioTranscription: {},
-                outputAudioTranscription: {},
-                translationConfig: {
-                  targetLanguageCode,
-                  echoTargetLanguage,
+                responseModalities: [Modality.TEXT],
+                inputAudioTranscription: {
+                  languageCodes: [],
                 },
-                ...(translateVoice
-                  ? {
-                      speechConfig: {
-                        voiceConfig: {
-                          prebuiltVoiceConfig: { voiceName: translateVoice },
-                        },
-                      },
-                    }
-                  : {}),
               },
               callbacks,
             })
-          : activeEngine === "openai-compat"
-            ? await browserAi.live.connect({
-                model: "gemini-3.5-transcribe-live",
-                config: {
-                  responseModalities: [Modality.TEXT],
-                  inputAudioTranscription: {
-                    languageCodes: [],
+          : await browserAi.live.connect({
+              model: "gemini-4-live",
+              config: {
+                responseModalities: [Modality.AUDIO],
+                realtimeInputConfig: {
+                  automaticActivityDetection: {
+                    startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
+                    prefixPaddingMs: 160,
+                    silenceDurationMs: 850,
                   },
                 },
-                callbacks,
-              })
-            : await browserAi.live.connect({
-                model: "gemini-4-live",
-                config: {
-                  responseModalities: [Modality.AUDIO],
-                  realtimeInputConfig: {
-                    automaticActivityDetection: {
-                      startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
-                      prefixPaddingMs: 160,
-                      silenceDurationMs: 850,
+                inputAudioTranscription: {},
+                outputAudioTranscription: {},
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: {
+                      voiceName: friendVoice ?? DEFAULT_FRIEND_VOICE,
                     },
                   },
-                  inputAudioTranscription: {},
-                  outputAudioTranscription: {},
-                  speechConfig: {
-                    voiceConfig: {
-                      prebuiltVoiceConfig: {
-                        voiceName: friendVoice ?? DEFAULT_FRIEND_VOICE,
-                      },
-                    },
-                  },
-                  systemInstruction: FRIEND_SYSTEM_INSTRUCTION,
-                  tools: [{ functionDeclarations: GEMINI_TOOL_DECLARATIONS }],
                 },
-                callbacks,
-              });
+                systemInstruction: FRIEND_SYSTEM_INSTRUCTION,
+                tools: [{ functionDeclarations: GEMINI_TOOL_DECLARATIONS }],
+              },
+              callbacks,
+            });
 
       if (intentionallyStoppedRef.current) {
         connected.close();
@@ -1141,40 +1101,37 @@ export function useLiveAgent(): UseLiveAgentResult {
           llmAbortRef.current !== null ||
           Date.now() < assistantOutputUntilMsRef.current + 350;
 
-        // In Talk mode, guard outbound mic audio with a peak-hold echo envelope gate
+        // Guard outbound mic audio with a peak-hold echo envelope gate
         // so laptop/phone/Bluetooth speaker bleed never leaks through or cuts Sol off
         // during long multi-sentence answers or brief network chunk gaps.
-        let forwardRealAudio = true;
-        if (modeRef.current === "talk") {
-          const outCtx = outputCtxRef.current;
-          const hwLatencySec =
-            (outCtx?.outputLatency ?? 0.14) + (outCtx?.baseLatency ?? 0.025);
-          const decision = bargeDetectorRef.current.update({
-            nowMs,
-            micLevel: level,
-            outputLevel: mouthLevelRef.current > 0 ? mouthLevelRef.current : 0,
-            assistantSpeaking: assistantBusy,
-            extraOutputLatencyMs: Math.round(hwLatencySec * 1000),
-          });
-          forwardRealAudio = decision.shouldForward;
+        const outCtx = outputCtxRef.current;
+        const hwLatencySec =
+          (outCtx?.outputLatency ?? 0.14) + (outCtx?.baseLatency ?? 0.025);
+        const decision = bargeDetectorRef.current.update({
+          nowMs,
+          micLevel: level,
+          outputLevel: mouthLevelRef.current > 0 ? mouthLevelRef.current : 0,
+          assistantSpeaking: assistantBusy,
+          extraOutputLatencyMs: Math.round(hwLatencySec * 1000),
+        });
+        const forwardRealAudio = decision.shouldForward;
 
-          if (!forwardRealAudio) {
-            if (decision.shouldBufferPreRoll) {
-              preRollRef.current.push(frameBase64);
-            } else {
-              preRollRef.current.clear();
-            }
-          } else if (decision.justTriggered) {
-            if (engineRef.current === "openai-compat") {
-              interruptLlmTurn();
-            }
-            const preFrames = preRollRef.current.drain();
-            if (activeLive) {
-              for (const pf of preFrames) {
-                activeLive.sendRealtimeInput({
-                  audio: { data: pf, mimeType: "audio/pcm;rate=16000" },
-                });
-              }
+        if (!forwardRealAudio) {
+          if (decision.shouldBufferPreRoll) {
+            preRollRef.current.push(frameBase64);
+          } else {
+            preRollRef.current.clear();
+          }
+        } else if (decision.justTriggered) {
+          if (engineRef.current === "openai-compat") {
+            interruptLlmTurn();
+          }
+          const preFrames = preRollRef.current.drain();
+          if (activeLive) {
+            for (const pf of preFrames) {
+              activeLive.sendRealtimeInput({
+                audio: { data: pf, mimeType: "audio/pcm;rate=16000" },
+              });
             }
           }
         }
@@ -1198,7 +1155,6 @@ export function useLiveAgent(): UseLiveAgentResult {
         // Natural turn endpointing after a brief pause in speech (OpenAI-compatible mode).
         if (
           engineRef.current === "openai-compat" &&
-          modeRef.current === "talk" &&
           !assistantBusy &&
           lastSpokeAtRef.current !== null &&
           !flushSentRef.current &&
@@ -1232,12 +1188,8 @@ export function useLiveAgent(): UseLiveAgentResult {
     }
   }, [
     phase,
-    mode,
     engine,
-    targetLanguageCode,
     friendVoice,
-    translateVoice,
-    echoTargetLanguage,
     startOutputMeter,
     scheduleAudioChunk,
     stopPlayback,
@@ -1296,20 +1248,111 @@ export function useLiveAgent(): UseLiveAgentResult {
     commitNotes(clearDoneNotes(notesRef.current), false);
   }, [commitNotes]);
 
-  const setMode = useCallback(
-    (next: AgentMode) => {
-      if (next === mode) return;
-      if (phase === "active" || phase === "connecting") {
-        intentionallyStoppedRef.current = true;
-        teardown("idle");
-      }
+  const sendTextPrompt = useCallback(
+    async (rawText: string) => {
+      const prompt = rawText.trim();
+      if (!prompt) return;
+
+      intentionallyStoppedRef.current = false;
+      clearFlushTimer();
+      interruptLlmTurn();
       setErrorMessage(null);
-      setInputTranscript("");
+      setInputTranscript(prompt);
       setOutputTranscript("");
       setSources([]);
-      setModeState(next);
+      setRippleKey((k) => k + 1);
+
+      // 1. Live voice session active -> send right into the live conversation.
+      if (liveSessionRef.current && phase === "active") {
+        if (engineRef.current === "openai-compat") {
+          pendingTranscriptRef.current = prompt;
+          await triggerOpenAiTurnRef.current?.();
+          return;
+        }
+        try {
+          stopPlayback(true);
+          setIsThinking(true);
+          liveSessionRef.current.sendClientContent({
+            turns: [{ role: "user", parts: [{ text: prompt }] }],
+            turnComplete: true,
+          });
+        } catch (err) {
+          setIsThinking(false);
+          setErrorMessage(humanizeError(err));
+        }
+        return;
+      }
+
+      // 2. Idle -> Custom OpenAI-compatible LLM streams captions via /api/llm-turn.
+      if (engineRef.current === "openai-compat") {
+        pendingTranscriptRef.current = prompt;
+        setIsSendingText(true);
+        try {
+          await triggerOpenAiTurnRef.current?.();
+        } finally {
+          setIsSendingText(false);
+        }
+        return;
+      }
+
+      // 3. Idle -> Gemini Interactions API (/api/chat) handles text prompt + tools.
+      const controller = new AbortController();
+      chatAbortRef.current = controller;
+      setIsSendingText(true);
+      setIsThinking(true);
+
+      try {
+        const res = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: prompt,
+            previousInteractionId: previousInteractionIdRef.current,
+            notes: notesRef.current,
+          }),
+          signal: controller.signal,
+        });
+        const data = (await res.json()) as {
+          text?: string;
+          interactionId?: string;
+          sources?: CitationSource[];
+          notes?: NoteItem[];
+          notesUpdated?: boolean;
+          error?: string;
+        };
+
+        if (controller.signal.aborted) return;
+
+        if (!res.ok) {
+          throw new Error(data.error || "Unable to get a response right now.");
+        }
+
+        if (typeof data.interactionId === "string" && data.interactionId) {
+          previousInteractionIdRef.current = data.interactionId;
+        }
+        if (typeof data.text === "string" && data.text.trim()) {
+          setOutputTranscript(data.text.trim());
+        }
+        if (Array.isArray(data.sources) && data.sources.length > 0) {
+          setSources(data.sources);
+        }
+        if (Array.isArray(data.notes)) {
+          commitNotes(data.notes, Boolean(data.notesUpdated));
+        }
+        setRippleKey((k) => k + 1);
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setErrorMessage(err instanceof Error ? err.message : "Unable to send prompt.");
+        }
+      } finally {
+        if (chatAbortRef.current === controller) {
+          chatAbortRef.current = null;
+        }
+        setIsThinking(false);
+        setIsSendingText(false);
+      }
     },
-    [mode, phase, teardown],
+    [clearFlushTimer, commitNotes, interruptLlmTurn, phase, stopPlayback],
   );
 
   const setEngine = useCallback(
@@ -1345,7 +1388,6 @@ export function useLiveAgent(): UseLiveAgentResult {
 
   const visualState = resolveParticleState({
     phase,
-    mode,
     muted,
     micLevel: micActive ? 0.5 : 0,
     isSpeaking,
@@ -1355,17 +1397,13 @@ export function useLiveAgent(): UseLiveAgentResult {
 
   return {
     phase,
-    mode,
     engine,
     customBaseUrl,
     customModel,
     customApiKey,
     visualState,
     muted,
-    targetLanguageCode,
     friendVoice,
-    translateVoice,
-    echoTargetLanguage,
     activeTool,
     inputTranscript,
     outputTranscript,
@@ -1374,23 +1412,21 @@ export function useLiveAgent(): UseLiveAgentResult {
     notesUpdatedKey,
     errorMessage,
     rippleKey,
+    isSendingText,
     micLevelRef,
     mouthLevelRef,
-    setMode,
     setEngine,
     setCustomBaseUrl,
     setCustomModel,
     setCustomApiKey,
     applyGroqPreset,
-    setTargetLanguageCode,
     setFriendVoice,
-    setTranslateVoice,
-    setEchoTargetLanguage,
     addNote,
     toggleNote,
     removeNote,
     clearCompletedNotes,
     toggleMute,
+    sendTextPrompt,
     start,
     stop,
     clearError,

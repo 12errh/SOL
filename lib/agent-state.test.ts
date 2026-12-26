@@ -2,8 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   DEFAULT_FRIEND_VOICE,
-  DEFAULT_TARGET_LANGUAGE,
-  getLanguageLabel,
   getStateCaption,
   resolveParticleState,
   validateInitConfig,
@@ -11,40 +9,31 @@ import {
 
 test("validateInitConfig defaults invalid inputs safely", () => {
   const cfg = validateInitConfig({});
-  assert.equal(cfg.mode, "talk");
-  assert.equal(cfg.targetLanguageCode, DEFAULT_TARGET_LANGUAGE);
+  assert.equal(cfg.engine, "gemini-live");
   assert.equal(cfg.voiceName, DEFAULT_FRIEND_VOICE);
-  assert.equal(cfg.echoTargetLanguage, false);
 });
 
-test("validateInitConfig accepts translate mode with speaker mirroring (null voice)", () => {
+test("validateInitConfig accepts openai-compat engine with valid voice", () => {
   const cfg = validateInitConfig({
-    mode: "translate",
-    targetLanguageCode: "JA",
-    voiceName: null,
-    echoTargetLanguage: true,
+    engine: "openai-compat",
+    voiceName: "Puck",
   });
-  assert.equal(cfg.mode, "translate");
-  assert.equal(cfg.targetLanguageCode, "ja");
-  assert.equal(cfg.voiceName, null);
-  assert.equal(cfg.echoTargetLanguage, true);
+  assert.equal(cfg.engine, "openai-compat");
+  assert.equal(cfg.voiceName, "Puck");
 });
 
-test("validateInitConfig rejects unknown voices and languages", () => {
+test("validateInitConfig rejects unknown voices", () => {
   const cfg = validateInitConfig({
-    mode: "translate",
-    targetLanguageCode: "xx-invalid",
+    engine: "gemini-live",
     voiceName: "custom_cloned_voice",
   });
-  assert.equal(cfg.targetLanguageCode, DEFAULT_TARGET_LANGUAGE);
-  assert.equal(cfg.voiceName, null);
+  assert.equal(cfg.voiceName, DEFAULT_FRIEND_VOICE);
 });
 
-test("resolveParticleState prioritizes errors, tools, speaking, and live mic loudness", () => {
+test("resolveParticleState prioritizes errors, tools, speaking, thinking, and live mic loudness", () => {
   assert.equal(
     resolveParticleState({
       phase: "error",
-      mode: "talk",
       muted: false,
       micLevel: 0.9,
       isSpeaking: true,
@@ -56,8 +45,19 @@ test("resolveParticleState prioritizes errors, tools, speaking, and live mic lou
 
   assert.equal(
     resolveParticleState({
-      phase: "active",
-      mode: "talk",
+      phase: "idle",
+      muted: false,
+      micLevel: 0,
+      isSpeaking: false,
+      isThinking: true,
+      activeTool: null,
+    }),
+    "thinking",
+  );
+
+  assert.equal(
+    resolveParticleState({
+      phase: "idle",
       muted: false,
       micLevel: 0,
       isSpeaking: false,
@@ -70,7 +70,6 @@ test("resolveParticleState prioritizes errors, tools, speaking, and live mic lou
   assert.equal(
     resolveParticleState({
       phase: "active",
-      mode: "talk",
       muted: false,
       micLevel: 0,
       isSpeaking: false,
@@ -83,20 +82,6 @@ test("resolveParticleState prioritizes errors, tools, speaking, and live mic lou
   assert.equal(
     resolveParticleState({
       phase: "active",
-      mode: "translate",
-      muted: false,
-      micLevel: 0.1,
-      isSpeaking: true,
-      isThinking: false,
-      activeTool: null,
-    }),
-    "streaming",
-  );
-
-  assert.equal(
-    resolveParticleState({
-      phase: "active",
-      mode: "talk",
       muted: false,
       micLevel: 0.45,
       isSpeaking: false,
@@ -109,7 +94,6 @@ test("resolveParticleState prioritizes errors, tools, speaking, and live mic lou
   assert.equal(
     resolveParticleState({
       phase: "active",
-      mode: "talk",
       muted: true,
       micLevel: 0.8,
       isSpeaking: false,
@@ -120,9 +104,10 @@ test("resolveParticleState prioritizes errors, tools, speaking, and live mic lou
   );
 });
 
-test("getStateCaption and getLanguageLabel produce clean human text", () => {
-  assert.equal(getLanguageLabel("ja"), "Japanese");
-  assert.equal(getStateCaption("streaming", "translate", null, "Japanese"), "Translating to Japanese");
-  assert.equal(getStateCaption("research", "talk", "search"), "Searching the web");
-  assert.equal(getStateCaption("idle", "talk", null), "");
+test("getStateCaption produces clean human text", () => {
+  assert.equal(getStateCaption("speaking", null), "Speaking");
+  assert.equal(getStateCaption("research", "search"), "Searching the web");
+  assert.equal(getStateCaption("analyse", "notes"), "Updating your list");
+  assert.equal(getStateCaption("thinking", null), "Thinking");
+  assert.equal(getStateCaption("idle", null), "");
 });
