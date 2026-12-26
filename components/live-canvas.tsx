@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import Image from "next/image";
 import { AnimatePresence, motion } from "motion/react";
 import {
   AudioLines,
@@ -166,8 +167,17 @@ export function LiveCanvas() {
         className="fixed inset-0 h-full w-full"
       />
 
-      {/* Quiet wordmark only — zero clutter */}
-      <div className="pointer-events-none fixed left-6 top-6 z-20 sm:left-8 sm:top-7">
+      {/* Quiet wordmark with particle icon — zero clutter */}
+      <div className="pointer-events-none fixed left-6 top-6 z-20 flex items-center gap-2 sm:left-8 sm:top-7">
+        <Image
+          src="/sol-bust-icon.jpg"
+          alt="Sol icon"
+          width={24}
+          height={24}
+          priority
+          referrerPolicy="no-referrer"
+          className="h-6 w-6 object-contain mix-blend-screen"
+        />
         <span className="text-[15px] font-medium tracking-tight text-white/70">
           Sol
         </span>
